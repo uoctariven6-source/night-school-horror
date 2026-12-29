@@ -62,9 +62,11 @@ const input = {
 // ============================================================ init
 function initRenderer() {
   const canvas = $('game-canvas');
-  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: !FAST, powerPreference: 'high-performance' });
+  renderer.setPixelRatio(FAST ? 0.7 : Math.min(window.devicePixelRatio || 1, 1.5));
   renderer.setSize(window.innerWidth, window.innerHeight, false);
+  // SwiftShader (headless QA) sometimes reports a spurious VALIDATE_STATUS warning for valid programs; keep full checks in normal mode
+  if (FAST) renderer.debug.checkShaderErrors = false;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.18;
@@ -334,8 +336,11 @@ function goTitle() {
 async function refreshResumeButton() {
   const info = $('resume-info');
   const btn = $('btn-resume');
+  let savedToken = null;
+  try { savedToken = localStorage.getItem('horror_token'); } catch (_) {}
+  if (!savedToken || !/^[a-f0-9]{32}$/.test(savedToken)) { btn.disabled = true; info.textContent = ''; return; }
   try {
-    const r = await api('/api/session/' + encodeURIComponent(localStorage.getItem('horror_token') || ''));
+    const r = await api('/api/session/' + encodeURIComponent(savedToken));
     if (r.ok && r.data && r.data.state) {
       const st = r.data.state;
       btn.disabled = false;
@@ -558,6 +563,13 @@ async function respawnAtCheckpoint() {
 function getInteractTarget() {
   const p = state.player, st = state.game;
   if (p.hidden) return { kind: 'unhide', label: '숨기에서 나오기', enabled: true };
+  const chased = state.fear > 0.3 || Object.values(state.ghosts).some((g) => g.mode === 'chase');
+  // hiding spots take priority while being chased
+  if (chased) {
+    for (const h of HIDE_SPOTS) {
+      if (Math.hypot(p.x - h.pos[0], p.z - h.pos[1]) <= 1.7) return { kind: 'hide', id: h.id, spot: h, label: h.label, enabled: true };
+    }
+  }
   // items
   let best = null, bestD = 1e9;
   for (const item of ITEMS) {
@@ -583,8 +595,8 @@ function getInteractTarget() {
     }
   }
   if (best) return best;
-  // hide spots
-  if (state.fear > 0.25 || Object.values(state.ghosts).some((g) => g.mode === 'chase')) {
+  // hide spots (calm approach also allowed when fear is high)
+  if (chased) {
     for (const h of HIDE_SPOTS) {
       const d = Math.hypot(p.x - h.pos[0], p.z - h.pos[1]);
       if (d <= 1.7) return { kind: 'hide', id: h.id, spot: h, label: h.label, enabled: true };
@@ -673,7 +685,7 @@ function onPickupTrigger(id) {
     g.x = -16.0; g.z = -7.4; g.wp = 0;
     g.g.root.position.set(g.x, 0, g.z); g.g.root.rotation.y = Math.PI; g.yaw = Math.PI;
     activateGhost('student', 'scare');
-    triggerScriptedScare('student', true, FAST ? 0.6 : 1.1);
+    triggerScriptedScare('student', true, FAST ? 0.9 : 1.2);
   } else if (id === 'flashlight') {
     const g = state.ghosts.necksnap;
     g.g.root.visible = true; g.mode = 'scare';
@@ -682,7 +694,7 @@ function onPickupTrigger(id) {
     g.yaw = Math.atan2(state.player.x - g.x, state.player.z - g.z);
     g.g.root.rotation.y = g.yaw;
     audio.crack();
-    triggerScriptedScare('necksnap', true, FAST ? 0.6 : 1.1);
+    triggerScriptedScare('necksnap', true, FAST ? 0.9 : 1.2);
     toast('동생의 손전등이 더 밝게 빛난다!', 2800);
     state.flashlight = true;
   } else if (id === 'diary3') {
@@ -721,10 +733,10 @@ function updateFinalSequence(dt, t) {
   sib.g.root.rotation.y = 0;
   sib.g.setJaw(0.85 - Math.sin(p * 8) * 0.15);
   sib.g.update(dt, t, { phase: t * 2 });
-  // camera pushes toward the child's face
-  const cx = 26.5, cz = SIBLING_SPAWN.z + 1.75 - p * 0.85;
-  camera.position.set(cx, 1.12 - p * 0.14, cz);
-  camera.lookAt(SIBLING_SPAWN.x, 0.84, SIBLING_SPAWN.z + 0.3);
+  // camera pushes toward the child's face, staying just outside the cage bars
+  const cx = 26.5, cz = SIBLING_SPAWN.z + 2.0 - p * 0.55;
+  camera.position.set(cx, 1.18 - p * 0.16, cz);
+  camera.lookAt(SIBLING_SPAWN.x, 0.88, SIBLING_SPAWN.z + 0.15);
   $('cutscene').classList.toggle('hidden', false);
   $('cutscene').classList.add('final-lines');
   const n = FINAL_LINES.length;
@@ -803,15 +815,25 @@ function updateFlashlight(dt, t) {
   const sl = scene.userData.scareLight;
   const hasToy = state.game.clues.includes('flashlight');
   const closeUp = state.mode === 'jumpscare' || state.mode === 'final';
-  const on = state.flashlight && (state.mode !== 'title' || true) && !state.player.hidden;
+  const on = state.flashlight && !state.player.hidden;
   const base = hasToy ? 40 : 30;
   const flick = 0.9 + Math.sin(t * 41) * 0.05 + (Math.random() < 0.02 ? -0.5 : 0);
-  f.spot.intensity = closeUp ? 20 : (on ? base * flick : 0);
-  f.spot.distance = hasToy ? 24 : 20;
+  // avoid blowing out the white ghost skin when a chasing ghost gets close to the lens
+  let nearFactor = 1;
+  if (state.mode === 'play') {
+    let md = 99;
+    for (const id in state.ghosts) { const g = state.ghosts[id]; if (g.mode === 'chase') md = Math.min(md, Math.hypot(g.x - state.player.x, g.z - state.player.z)); }
+    if (md < 3.2) nearFactor = Math.max(0.07, Math.pow(md / 3.2, 1.7));
+  }
+  const spotI = state.mode === 'jumpscare' ? 2.0 : (state.mode === 'final' ? 3.0 : (on ? base * flick * nearFactor : 0));
+  f.spot.intensity = spotI;
+  f.spot.distance = closeUp ? 10 : (hasToy ? 24 : 20);
   f.spot.color.setHex(closeUp ? 0xcfe2ea : (hasToy ? 0x8fdcff : 0x7cc8ff));
-  f.fill.intensity = on ? (closeUp ? 0.5 : 1.0) : 0.15;
-  sl.intensity = state.mode === 'jumpscare' ? 6.5 : (state.mode === 'final' ? 3.2 : 0);
+  f.fill.intensity = state.mode === 'jumpscare' ? 0.22 : (state.mode === 'final' ? 0.35 : (on ? 1.0 : 0.15));
+  sl.intensity = state.mode === 'jumpscare' ? 1.1 : (state.mode === 'final' ? 2.2 : 0);
+  sl.visible = sl.intensity > 0;
   if (state.mode !== 'title') scene.userData.titleLight.intensity = 0;
+  scene.userData.titleLight.visible = state.mode === 'title';
   school.beamMesh.visible = on && !closeUp;
   if (school.beamMesh.visible) school.beamMesh.material.opacity = 0.05 + 0.03 * flick + (hasToy ? 0.02 : 0);
 }
@@ -819,8 +841,10 @@ function updateFlashlight(dt, t) {
 // ============================================================ main loop
 function frame(now) {
   rafId = requestAnimationFrame(frame);
-  const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+  const rawDt = Math.max(0.001, (now - lastTime) / 1000);
   lastTime = now;
+  // frame-rate independent simulation: on slow devices a frame may take >200ms; collision uses sub-steps so large dt stays safe
+  const dt = Math.min(0.25, rawDt);
   const t = now / 1000;
 
   if (state.mode === 'title') {
@@ -841,7 +865,7 @@ function frame(now) {
   if (state.mode === 'opening' || state.mode === 'ending') {
     const c = state.cutscene;
     if (c) {
-      c.t += dt;
+      c.t += Math.min(0.5, rawDt);
       const p = Math.min(1, c.t / c.dur);
       const sc = c.type === 'opening' ? opening : ending;
       sc.update(p, dt, c.t);
@@ -864,7 +888,7 @@ function frame(now) {
   if (state.mode === 'jumpscare') {
     const sc = state.scare;
     if (sc) {
-      sc.t += dt;
+      sc.t += Math.min(0.3, rawDt);
       const g = state.ghosts[sc.ghostId];
       // force the ghost to face the camera & show its face in close-up
       const dx = state.player.x - g.x, dz = state.player.z - g.z;
@@ -896,7 +920,7 @@ function frame(now) {
   }
 
   if (state.mode === 'play') {
-    state.game.playSeconds += dt;
+    state.game.playSeconds += Math.min(0.5, rawDt);
     updatePlayer(dt);
     updateFlashlight(dt, t);
     updateGhostAI(dt, t);

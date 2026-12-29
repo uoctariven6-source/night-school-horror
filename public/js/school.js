@@ -289,6 +289,8 @@ export function buildSchool(scene) {
   addFixture('stair', 21.3, 2.65, 0, { flicker: 0.5, intensity: 1.2, dist: 6, cool: 0xff5040 });
 
   // ==================================================== windows (rainy night glass)
+  const windowLights = [];
+  const clueLights = [];
   function addWindow(x, y, z, w, h, ry) {
     const g = new THREE.Group(); g.position.set(x, y, z); g.rotation.y = ry; root.add(g);
     const frame = M.woodDark();
@@ -305,6 +307,7 @@ export function buildSchool(scene) {
     plane(g, w, h, glassMat, 0, 0, -0.01);
     // faint blue light spilling in from the moon
     const spill = new THREE.PointLight(0x4f86c8, 0.7, 5.5, 2); spill.position.set(0, 0, 0.5); g.add(spill);
+    windowLights.push({ light: spill, x, z });
     return g;
   }
   // classroom west wall (x=-19.85), art north wall, science north wall, office east wall, bathroom high window, lobby entrance glass
@@ -415,6 +418,7 @@ export function buildSchool(scene) {
           // locker 17 slightly ajar with cold light leaking out
           box(root, 0.02, 1.8, 0.36, simpleMat(0x0b1010, 0.8), cx - w / 2 + 0.03, 0.95, -1.47, 0.35);
           const leak = new THREE.PointLight(0x5fd6ff, 0.9, 2.4, 2); leak.position.set(cx, 1.0, -1.3); root.add(leak);
+          clueLights.push({ light: leak, x: cx, z: -1.3 });
         }
         // number plate
         const num = b.start + i;
@@ -833,9 +837,9 @@ export function buildSchool(scene) {
     box(root, 4.1, 0.1, 0.1, barMat, 26.5, 2.75, -3.02);
     box(root, 4.1, 0.1, 0.1, barMat, 26.5, 0.06, -3.02);
     box(root, 4.1, 0.06, 3.95, simpleMat(0x1a1c1c, 0.9), 26.5, 2.78, -4.95);
-    // welded gate with padlock in the middle
-    box(root, 0.9, 0.08, 0.08, barMat, 26.5, 1.1, -2.97);
-    box(root, 0.16, 0.2, 0.08, simpleMat(0x8a6a28, 0.4, { metal: 0.8 }), 26.5, 1.1, -2.93);
+    // welded gate with padlock in the middle (kept small & dark so the final close-up is not blown out)
+    box(root, 0.9, 0.07, 0.07, barMat, 26.5, 1.1, -2.97);
+    box(root, 0.085, 0.105, 0.045, simpleMat(0x3a3024, 0.6, { metal: 0.5 }), 26.5, 1.1, -2.93);
     // inside cage: child's chair, crayons, torn picture, chalk drawing
     box(root, 0.34, 0.04, 0.34, M.wood(), 25.3, 0.36, -3.9);
     box(root, 0.34, 0.34, 0.04, M.wood(), 25.3, 0.56, -4.08);
@@ -905,6 +909,7 @@ export function buildSchool(scene) {
     const head = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.034, 0.07, 14), metal); head.rotation.z = -Math.PI / 2; head.position.x = 0.12; g.add(head);
     const lens = new THREE.Mesh(new THREE.CircleGeometry(0.04, 14), new THREE.MeshBasicMaterial({ color: 0x9fe4ff, toneMapped: false })); lens.position.x = 0.158; lens.rotation.y = Math.PI / 2; g.add(lens);
     const pl = new THREE.PointLight(0x5fd0ff, 1.6, 3.5, 2); pl.position.set(0.25, 0.05, 0); g.add(pl);
+    clueLights.push({ light: pl, x: 3.4, z: -5.6 });
     return g;
   }
   function makeDiaryMesh(seed, drawing, heading) {
@@ -987,13 +992,20 @@ export function buildSchool(scene) {
   let elapsed = 0;
   function update(dt, t, camPos) {
     elapsed = t;
-    // flicker fluorescent lights
+    const cam = camPos || { x: 0, z: 0 };
+    // flicker fluorescent lights — only the 4 nearest fixtures keep a live light (perf + phone GPU friendly)
+    const nearFx = [];
     for (const f of fixtures) {
-      if (f.dead) { f.light.intensity = 0; f.tubeMat.emissiveIntensity = 0; continue; }
+      const dist = Math.hypot(cam.x - f.g.position.x, cam.z - f.g.position.z);
+      if (!f.dead && dist < 17) nearFx.push([dist, f]);
+      else { f.light.visible = false; f.light.intensity = 0; f.tubeMat.emissiveIntensity = f.dead ? 0 : 0.02; }
+    }
+    nearFx.sort((a, b) => a[0] - b[0]);
+    for (let i = 0; i < nearFx.length; i++) {
+      const f = nearFx[i][1];
+      if (i >= 4) { f.light.visible = false; f.light.intensity = 0; f.tubeMat.emissiveIntensity = 0.14; continue; }
+      f.light.visible = true;
       f.timer -= dt;
-      const dist = camPos ? Math.hypot(camPos.x - f.g.position.x, camPos.z - f.g.position.z) : 0;
-      const near = dist < 16;
-      if (!near) { f.light.intensity = 0; f.tubeMat.emissiveIntensity = 0.02; continue; }
       if (f.burst > 0) {
         f.burst -= dt;
         const fl = Math.random() < 0.55 ? 1 : 0.15;
@@ -1007,12 +1019,14 @@ export function buildSchool(scene) {
         const level = f.on ? 0.75 + Math.random() * 0.35 : 0.06;
         f.light.intensity = f.baseI * level;
         f.tubeMat.emissiveIntensity = (f.on ? 1.8 + Math.random() * 1.2 : 0.12);
-        // cold blue-green tint wobble
       }
       if (f.burst <= 0 && f.timer > 0.1) {
         f.light.intensity *= 0.96 + Math.sin(t * 37 + f.seed) * 0.04;
       }
     }
+    // window spill & clue lights only when close
+    for (const w of windowLights) w.light.visible = Math.hypot(cam.x - w.x, cam.z - w.z) < 7.5;
+    for (const c of clueLights) c.light.visible = Math.hypot(cam.x - c.x, cam.z - c.z) < 5.5;
     // clue sprite bob
     for (const id in clueVisuals) {
       const c = clueVisuals[id];
