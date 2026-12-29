@@ -306,7 +306,7 @@ function startPeek(now, opts = {}) {
   if (!placed) {
     const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
     const tries = [];
-    for (const off of [0, 0.45, -0.45, 0.8, -0.8, 1.57, -1.57, 2.4, -2.4, Math.PI]) for (const dist of [6.2, 5.2, 4.4, 3.4, 7.4]) tries.push([dist, off]);
+    for (const off of [0, 0.45, -0.45, 0.8, -0.8, 1.57, -1.57, 2.4, -2.4, Math.PI]) for (const dist of [6.2, 5.2, 4.4, 3.6, 3.0, 2.6]) tries.push([dist, off]);
     for (const [dist, off] of tries) {
       const ca = Math.cos(off), sa = Math.sin(off);
       const dx = -Math.sin(p.yaw + off), dz = -Math.cos(p.yaw + off);
