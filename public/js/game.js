@@ -1,14 +1,17 @@
-// 「어둠의 학교」 — main game orchestrator (title → opening → play → scare → final → ending).
+// 《없는 아이》 v2.0.0 — main game orchestrator
+// title → PART 1 opening cutscene → PART 2 direct-touch exploration → finale → PART 3 ending cutscene → ending card.
 import * as THREE from '../vendor/three.module.min.js';
 import {
-  ZONES, ZONE_NAME, DOORS, ITEMS, ITEM_MAP, HIDE_SPOTS, PATROLS, START, FINAL_POINT, SIBLING_SPAWN,
-  GAME_META, SPEEDS, PLAYER_RADIUS, INTERACT_RADIUS,
-  createInitialState, normalizeState, applyAction, canPickup, canOpenDoor, allClues, isWalkable, moveWithCollision, zoneAt
+  ZONES, ZONE_NAME, ZONE_CHAPTER, CHAPTER_NAME, DOORS, ITEMS, ITEM_MAP, STAIRS, PUZZLE_DATA, PUZZLE_SPOTS, SPECIAL_SPOTS, HIDE_SPOTS,
+  PATROLS, START, GAME_META, SPEEDS, PLAYER_RADIUS, INTERACT_RADIUS, CLUE_IDS, KEY_IDS, PUZZLE_IDS, CODE_CLUE_IDS,
+  WALLS, FLOOR_OFFSET,
+  createInitialState, normalizeState, applyAction, canPickup, canOpenDoor, canTakeStairs, isWalkable, moveWithCollision, zoneAt, floorAt
 } from './worldData.js';
 import { buildSchool } from './school.js';
-import { createGhost, GHOST_INFO } from './ghosts.js';
+import { createGhost, GHOST_INFO, createHumanFigure } from './ghosts.js';
 import { HorrorAudio } from './audio.js';
-import { createOpeningScene, createEndingScene } from './cutscenes.js';
+import { createOpeningScene, createEndingScene, PART1_CUES, PART3_CUES } from './cutscenes.js';
+import { icon } from './icons.js';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -16,102 +19,90 @@ const FAST = params.get('fast') === '1';
 const DEBUG_VIEW = params.get('view');
 
 const GHOST_DEFS = {
-  longhair: { spawn: [13.5, 0.4], yaw: -Math.PI / 2, sightMul: 1.0 },
-  student: { spawn: [-16.0, -7.4], yaw: 0, sightMul: 0.95 },
-  necksnap: { spawn: [4.9, -6.9], yaw: Math.PI, sightMul: 1.0 },
-  shadow: { spawn: [18.5, -0.9], yaw: -Math.PI / 2, sightMul: 1.15 },
-  sibling: { spawn: [SIBLING_SPAWN.x, SIBLING_SPAWN.z], yaw: 0, sightMul: 0 }
+  teacher: { spawn: [-16.0, -9.2], yaw: 0 },
+  underbed: { spawn: [4.4, -7.5], yaw: Math.PI },
+  mirror: { spawn: [9.4, 5.2], yaw: Math.PI / 2 },
+  tube: { spawn: [67.4, -8.7], yaw: 0 },
+  librarian: { spawn: [86.4, -8.5], yaw: 0 },
+  pianist: { spawn: [157.2, -6.55], yaw: Math.PI },
+  announcer: { spawn: [168.7, -9.05], yaw: 0 },
+  child: { spawn: [247.5, -4.5], yaw: 0 }
 };
-
-const FINAL_LINES = [
-  { who: '동생', text: '…오빠.' },
-  { who: '동생', text: '나… 오빠를 원망한 적 없어.' },
-  { who: '동생', text: '그냥… 오빠가 나를 기억해 줬으면 좋겠어.' },
-  { who: '동생', text: '그날, 나를 혼자 두고 가서… 무서웠어.' },
-  { who: '동생', text: '이제… 나를 놓아줘.' }
-];
+const TUBE_POSITIONS = [[67.4, -8.7], [70.2, -8.7], [76.0, -8.7]];
 
 const state = {
   mode: 'loading',
-  session: null,        // {token, code}
+  session: null,
   game: createInitialState(),
-  player: { x: START.x, z: START.z, yaw: START.yaw, pitch: 0, stamina: 100, bob: 0, stepDist: 0, hidden: null },
+  player: { x: START.x, z: START.z, yaw: START.yaw, pitch: 0, stamina: 100, bob: 0, stepDist: 0, hidden: null, moving: 0, sprinting: false },
   flashlight: true,
   fear: 0,
   cutscene: null,
   scare: null,
-  final: null,
+  finale: null,
   syncTimer: 0,
   ghosts: {},
-  sessionRestored: false
+  visited: new Set(),
+  local: {
+    curtainOpened: false, mirrorStage: 0, p1Selected: null, anomaly: false, stairStage: 0, stairYawStart: 0,
+    seenSpecials: {}, readLog: false, annTimer: 8, hintT: 0, lastZone: null, pickupTimes: {}, teacherWarned: false, ambientT: 3
+  },
+  markers: new Map(),
+  hold: null,
+  keypad: null,
+  archiveOpen: false,
+  dialogueT: 0,
+  lastCueIdx: -1
 };
 
-let renderer, scene, camera, school, audio, opening, ending;
-let titleCamT = 0;
-let lastTime = 0;
-let rafId = 0;
+let renderer, scene, camera, school, audio, opening, ending, silhouette;
+let titleCamT = 0, lastTime = 0, rafId = 0;
 
 // ============================================================ input
 const input = {
   keys: new Set(),
   joy: { active: false, id: null, x: 0, y: 0 },
   sprintHeld: false,
-  look: { active: false, id: null, lastX: 0, lastY: 0 }
+  look: { active: false, id: null, lastX: 0, lastY: 0, startX: 0, startY: 0, moved: 0, downT: 0 }
 };
 
-// ============================================================ init
+// ============================================================ init renderer / scene
 function initRenderer() {
   const canvas = $('game-canvas');
   renderer = new THREE.WebGLRenderer({ canvas, antialias: !FAST, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(FAST ? 0.7 : Math.min(window.devicePixelRatio || 1, 1.5));
+  renderer.setPixelRatio(FAST ? 0.45 : Math.min(window.devicePixelRatio || 1, 1.5));
   renderer.setSize(window.innerWidth, window.innerHeight, false);
-  // SwiftShader (headless QA) sometimes reports a spurious VALIDATE_STATUS warning for valid programs; keep full checks in normal mode
   if (FAST) renderer.debug.checkShaderErrors = false;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.18;
+  renderer.toneMappingExposure = 1.5;
   window.addEventListener('resize', () => {
     renderer.setSize(window.innerWidth, window.innerHeight, false);
-    if (opening) { opening.camera.aspect = window.innerWidth / window.innerHeight; opening.camera.updateProjectionMatrix(); }
-    if (ending) { ending.camera.aspect = window.innerWidth / window.innerHeight; ending.camera.updateProjectionMatrix(); }
-    if (camera) { camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); }
+    for (const c of [opening?.camera, ending?.camera, camera]) { if (c) { c.aspect = window.innerWidth / window.innerHeight; c.updateProjectionMatrix(); } }
   });
 }
 
 function initMainScene() {
   scene = new THREE.Scene();
   scene.background = new THREE.Color(0x04070c);
-  scene.fog = new THREE.FogExp2(0x050a12, 0.058);
-  camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.05, 70);
+  scene.fog = new THREE.FogExp2(0x050a12, 0.045);
+  camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.05, 80);
   camera.rotation.order = 'YXZ';
   scene.add(camera);
-  const hemi = new THREE.HemisphereLight(0x1a2c48, 0x03050a, 0.30);
-  scene.add(hemi);
-
+  scene.add(new THREE.HemisphereLight(0x2c466e, 0x080c14, 1.15));
   school = buildSchool(scene);
 
-  // flashlight (cold blue volumetric-looking spotlight)
-  const spot = new THREE.SpotLight(0x4da6ff, 34, 20, 0.46, 0.72, 1.6);
+  // flashlight
+  const spot = new THREE.SpotLight(0x6fc0ff, 50, 26, 0.52, 0.62, 1.25);
   spot.position.set(0.22, -0.16, -0.08);
   const target = new THREE.Object3D(); target.position.set(0, -0.05, -6);
   camera.add(spot); camera.add(target); spot.target = target;
-  // soft fill right at the player so nearby surfaces are readable
-  const fill = new THREE.PointLight(0x2f6fa8, 1.1, 4.2, 2);
-  fill.position.set(0, 0.1, 0.2); camera.add(fill);
+  const fill = new THREE.PointLight(0x3a7fb8, 4.5, 6, 2); fill.position.set(0, 0.1, 0.2); camera.add(fill);
   scene.userData.flashlight = { spot, target, fill };
-  // volumetric cone
-  camera.add(school.beamMesh);
-  school.beamMesh.position.set(0.22, -0.16, -0.08);
-  school.beamMesh.scale.set(0.42, 0.42, 0.95);
-  // neutral cold-white light used only for jump-scare / final close-ups so faces read pale instead of cyan
-  const scareLight = new THREE.PointLight(0xd8e6ee, 0, 4.5, 2);
-  scareLight.position.set(0, 0.15, -0.3);
-  camera.add(scareLight);
+  camera.add(school.beamMesh); school.beamMesh.position.set(0.22, -0.16, -0.08); school.beamMesh.scale.set(0.42, 0.42, 0.95);
+  const scareLight = new THREE.PointLight(0xd8e6ee, 0, 4.5, 2); scareLight.position.set(0, 0.15, -0.3); camera.add(scareLight);
   scene.userData.scareLight = scareLight;
-  // title screen accent light
-  const titleLight = new THREE.PointLight(0x5fb4ff, 0, 14, 2);
-  titleLight.position.set(-1.2, 2.7, 3.2);
-  scene.add(titleLight);
+  const titleLight = new THREE.PointLight(0x5fb4ff, 0, 16, 1.6); titleLight.position.set(-1.2, 2.7, 3.2); scene.add(titleLight);
   scene.userData.titleLight = titleLight;
 
   // ghosts
@@ -119,98 +110,171 @@ function initMainScene() {
     const g = createGhost(id);
     scene.add(g.root);
     const def = GHOST_DEFS[id];
-    state.ghosts[id] = {
-      id, def, g, x: def.spawn[0], z: def.spawn[1], yaw: def.yaw,
-      mode: 'hidden', wp: 0, lostTimer: 0, chaseTime: 0, stuck: 0, whisperT: 3 + Math.random() * 3
-    };
-    g.root.visible = false;
-    g.root.position.set(def.spawn[0], 0, def.spawn[1]);
-    g.root.rotation.y = def.yaw;
+    state.ghosts[id] = { id, def, g, x: def.spawn[0], z: def.spawn[1], yaw: def.yaw, mode: 'hidden', wp: 0, lostTimer: 0, chaseTime: 0, stuck: 0, whisperT: 3 + Math.random() * 3, stepT: 0, lookTimer: 0, tubeIdx: 0, ignoreT: 0, noteT: 0, lastNoise: null, staticT: 0 };
+    g.root.visible = false; g.root.position.set(def.spawn[0], 0, def.spawn[1]); g.root.rotation.y = def.yaw;
   }
-  // sibling is always silently present in the basement cage
-  const sib = state.ghosts.sibling;
-  sib.g.root.visible = true; sib.g.setJaw(0.2);
-  sib.g.root.position.set(SIBLING_SPAWN.x, 0, SIBLING_SPAWN.z);
-
-  // dust points that follow the player softly (the static dust cloud is in school)
+  // corridor-end child silhouette (lobby toy event / corridor2 note event)
+  silhouette = createHumanFigure({ height: 0.98, child: true, raincoat: true, skinColor: 0x20262c });
+  silhouette.traverse((o) => { if (o.material) { o.material = new THREE.MeshBasicMaterial({ color: 0x05070a, transparent: true, opacity: 0.92 }); } });
+  silhouette.visible = false; scene.add(silhouette);
   scene.add(school.dust);
 }
 
 // ============================================================ UI helpers
-function show(el, on) { el.classList.toggle('hidden', !on); }
+function show(el, on) { if (el) el.classList.toggle('hidden', !on); }
+function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 function toast(text, dur = 3600) {
-  const t = $('toast');
-  t.textContent = text;
-  t.classList.remove('show');
-  void t.offsetWidth;
-  t.classList.add('show');
-  clearTimeout(toast._t);
-  toast._t = setTimeout(() => t.classList.remove('show'), dur);
+  const t = $('toast'); t.textContent = text; t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), dur);
 }
 function setSubtitle(text, who) {
   const el = $('cut-subtitle');
   if (!text) { el.classList.remove('show'); return; }
-  el.innerHTML = who ? `<span class="who">${who}</span>${escapeHtml(text)}` : escapeHtml(text);
+  el.innerHTML = who ? `<span class="who">${escapeHtml(who)}</span>${escapeHtml(text)}` : escapeHtml(text);
   el.classList.add('show');
 }
-function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+function dialogue(text, who = '형', dur = 4200) {
+  const d = $('dialogue'); $('dialogue-who').textContent = who; $('dialogue-text').textContent = text;
+  d.classList.remove('hidden'); state.dialogueT = dur / 1000;
+}
+function fillIcons(root = document) {
+  root.querySelectorAll('[data-icon]').forEach((el) => { el.innerHTML = icon(el.dataset.icon, Number(el.dataset.size) || 20); });
+}
+
+// ============================================================ objective / HUD
+function hasClue(st, id) { return st.clues.includes(id); }
+function solve(st, pid) { return !!st.puzzles[pid]?.solved; }
+function computeObjective(st) {
+  const c = (id) => st.clues.includes(id);
+  const k = (id) => st.keys.includes(id);
+  const d = (id) => !!st.doors[id];
+  if (!c('toy') || !c('slipper') || !c('signboard')) {
+    const miss = [];
+    if (!c('toy')) miss.push('현관 바닥의 노란 장난감');
+    if (!c('slipper')) miss.push('신발장 구석의 작은 실내화');
+    if (!c('signboard')) miss.push('현관 안내판');
+    return { text: '1층 현관을 살펴라 — 동생의 흔적을 찾아라', hint: `아직 찾지 못한 것: ${miss.join(' · ')}`, key: 'lobby1' };
+  }
+  if (!k('key_classroom')) return { text: '신발장에서 1학년 교실 열쇠를 찾아라', hint: '실내화를 주운 뒤 신발장 안쪽을 다시 살펴본다. 열쇠는 실내화 칸 깊숙이 있었다.', key: 'key_classroom' };
+  if (!d('d_classroom')) return { text: '1층 복도 북쪽, 1학년 교실 문을 열어라', hint: '문패 「1-1」. 문가에 다가가 문을 누르면 열린다.', key: 'd_classroom' };
+  if (!solve(st, 'p1')) return { text: '1학년 교실 — 책상 6개를 키 순서대로 배치하라', hint: '우리 반 규칙: 왼쪽부터 키가 작은 순서(118→121→124→127→130→133cm). 책상 하나를 누른 뒤 다른 책상을 누르면 자리가 바뀐다. 칠판 앞 선생님이 지켜본다.', key: 'p1' };
+  if (!k('key_office')) return { text: '교탁 서랍에서 교무실 열쇠를 챙겨라', hint: '칠판 아래 교탁 위에 열쇠가 놓여 있다.', key: 'key_office' };
+  if (!d('d_office')) return { text: '1층 복도, 교무실 문을 열어라', hint: '문패 「교무실」 — 복도 북쪽, 교실 오른편.', key: 'd_office' };
+  if (!c('student_record')) return { text: '교무실 책상에서 찢어진 학생 기록을 찾아라', hint: '서류가 흩어진 책상 위를 눌러 조사한다.', key: 'student_record' };
+  if (!k('key_infirmary')) return { text: '교무실 동쪽 벽 열쇠함에서 보건실 열쇠를 챙겨라', hint: '열쇠가 줄지어 걸린 열쇠함이 벽에 붙어 있다.', key: 'key_infirmary' };
+  if (!d('d_infirmary')) return { text: '1층 복도, 보건실 문을 열어라', hint: '문패 「보건실」 — 복도 북쪽 안쪽.', key: 'd_infirmary' };
+  if (!state.local.curtainOpened) return { text: '보건실 — 커튼 뒤의 목소리를 확인하라', hint: '커튼 뒤에서 “나도 같이 놀고 싶어.”라고 속삭인다. 커튼을 눌러 열어 본다.', key: 'curtain' };
+  if (!c('child_drawing')) return { text: '보건실 — 침대 밑에서 어린아이의 그림을 찾아라', hint: '커튼이 열린 침대 아래를 살펴본다.', key: 'child_drawing' };
+  if (!solve(st, 'p2')) return { text: '보건실 약품장 — 3자리 숫자 자물쇠를 풀어라', hint: '투약 기록: 오전 3명 · 점심 후 2명 · 오후 1명. 기록을 읽은 뒤 약품장 자물쇠를 누른다.', key: 'p2' };
+  if (!k('key_bathroom')) return { text: '약품장 안쪽에서 화장실 열쇠를 챙겨라', hint: '열린 약품장 안쪽을 누른다.', key: 'key_bathroom' };
+  if (!d('d_bathroom')) return { text: '1층 복도 남쪽, 화장실 문을 열어라', hint: '문패 「화장실」 — 복도 남쪽.', key: 'd_bathroom' };
+  if (!k('key_2f')) return { text: '화장실 — 2층 계단 열쇠를 챙겨 나와라', hint: '거울을 들여다보면 거울 속 아이가 가까워진다. 칸막이 안쪽에 열쇠가 있다. 추격당하면 칸막이에 숨거나(0.5초 꾹) 달려서 나가라.', key: 'key_2f' };
+  if (!state.local.anomaly && !c('note_dark')) return { text: '1층 복도 동쪽 계단으로 2층에 올라가라', hint: '복도 동쪽 「2층 계단」 입구를 누른다.', key: 'stairs2' };
+  if (!c('note_dark')) return { text: '2층 복도 — 사라진 아이가 남긴 쪽지를 주워라', hint: '복도 번호가 201, 202, 203 → 201, 203, 201로 바뀌었다. 쪽지는 복도 안쪽 바닥에 있다.', key: 'note_dark' };
+  if (!d('d_science')) return { text: '2층 복도 — 과학실 문을 열어라', hint: '문패 「과학실」 — 복도 북쪽 왼편.', key: 'd_science' };
+  if (!solve(st, 'p3')) return { text: '과학실 — 빛과 그림자 장치를 맞춰라 (해 → 달 → 별)', hint: '서쪽 벽의 거울 장치 세 개를 순서대로 누른다. 벽의 그림을 읽어 보면 순서가 적혀 있다.', key: 'p3' };
+  if (!c('recorder')) return { text: '과학실 숨겨진 서랍에서 녹음기를 챙겨라', hint: '실험대 아래 열린 서랍을 누른다.', key: 'recorder' };
+  if (!d('d_library')) return { text: '2층 복도 — 도서관 문을 열어라', hint: '문패 「도서관」 — 복도 북쪽 오른편.', key: 'd_library' };
+  if (!solve(st, 'p4')) return { text: "도서관 — 사라진 책 '시각'을 가장 낮은 책장에서 찾아라", hint: '높은 책장(5단) · 중간 책장(3단) · 낮은 책장(1단). 사서가 소리를 듣고 쫓아온다 — 달리지 말고, 책장 사이에 0.5초 꾹 눌러 숨자.', key: 'p4' };
+  if (!c('old_letter')) return { text: '낮은 책장에서 오래된 편지를 챙겨라', hint: '낮은 책장 위 「시각」 책 옆에 편지가 끼워져 있다.', key: 'old_letter' };
+  if (!k('key_3f')) return { text: '사서 책상에서 3층 계단 열쇠를 챙겨라', hint: '도서관 안쪽 사서 책상 위.', key: 'key_3f' };
+  if (!d('d_music') && !k('tape')) return { text: '2층 복도 동쪽 3층 계단으로 올라가 음악실로 가라', hint: '복도 동쪽 「3층 계단」 입구를 누른다.', key: 'stairs3' };
+  if (!d('d_music')) return { text: '3층 계단 — 음악실 문을 열어라', hint: '문패 「음악실」 — 3층 복도 북쪽 왼편.', key: 'd_music' };
+  if (!solve(st, 'p5')) return { text: '음악실 — 피아노 → 종 → 오르골 순서로 연주하라', hint: '악보판에 순서가 적혀 있다. 순서를 틀리면 소리가 나서 피아노 치는 아이가 달려온다. 발소리를 죽여라(걷기).', key: 'p5' };
+  if (!c('tape')) return { text: '피아노 아래에서 카세트테이프를 챙겨라', hint: '피아노 밑을 누른다.', key: 'tape' };
+  if (!d('d_broadcast')) return { text: '3층 계단 — 방송실 문을 열어라', hint: '문패 「방송실」 — 3층 복도 북쪽 오른편.', key: 'd_broadcast' };
+  if (!c('student_list')) return { text: '방송실 컴퓨터에서 오래된 학생 명단을 확인하라', hint: '콘솔 위 모니터 앞 서류를 누른다.', key: 'student_list' };
+  if (!k('key_basement')) return { text: '방송실에서 지하 창고 열쇠를 챙겨라', hint: '콘솔 오른쪽 모니터 옆.', key: 'key_basement' };
+  if (!solve(st, 'p6')) return { text: '1층 복도 동쪽 「지하 창고」로 내려가 — 잠긴 방 4자리 암호를 풀어라', hint: '암호 단서: 보건실 3 · 과학실 3 · 음악실 3 · 도서관 1 (단서 보관함에서 확인). 벽의 그림들도 살펴보자.', key: 'p6' };
+  if (!d('d_locked')) return { text: '지하 창고 — 잠긴 방 문을 열어라', hint: '잠긴 방 문 옆 숫자 패널을 누르고 4자리 암호를 입력한다.', key: 'd_locked' };
+  if (!c('back_picture')) return { text: '잠긴 방 안 — 작은 의자 위 그림을 살펴라', hint: '작은 의자와 장난감, 그리고 그림 뒷면이 있다.', key: 'back_picture' };
+  return { text: '…형, 나 여기 있어.', hint: '모든 것을 확인했다.', key: 'done' };
+}
 
 function updateHud() {
   const st = state.game;
   $('mental-fill').style.width = `${Math.max(0, Math.min(100, st.mental))}%`;
-  const clues = ITEMS.filter((i) => i.kind === 'clue');
-  const keys = ITEMS.filter((i) => i.kind === 'key');
-  const nextClue = clues.find((c) => !st.clues.includes(c.id));
-  $('clue-count').textContent = `${st.clues.length} / ${clues.length}`;
-  $('key-count').textContent = `${st.keys.length} / ${keys.length}`;
-  // inventory chips
-  const inv = $('inventory');
-  inv.innerHTML = '';
+  $('mental-fill').classList.toggle('low', st.mental < 35);
+  $('clue-count').textContent = `${st.clues.length} / ${CLUE_IDS.length}`;
+  $('key-count').textContent = `${st.keys.length} / ${KEY_IDS.length}`;
+  $('puzzle-count').textContent = `${PUZZLE_IDS.filter((p) => solve(st, p)).length} / ${PUZZLE_IDS.length}`;
+  const inv = $('inventory'); inv.innerHTML = '';
   for (const id of st.clues.concat(st.keys)) {
-    const it = ITEM_MAP[id];
-    if (!it) continue;
-    const chip = document.createElement('span');
-    chip.className = `chip ${it.kind}`;
-    chip.textContent = it.short;
-    inv.appendChild(chip);
+    const it = ITEM_MAP[id]; if (!it) continue;
+    const chip = document.createElement('span'); chip.className = `chip ${it.kind}`; chip.textContent = it.short; inv.appendChild(chip);
   }
-  // objective
-  let obj = '';
-  if (nextClue) {
-    if (st.clues.length === 0) obj = '현관 로비에서 동생의 흔적을 찾아라.';
-    else obj = `다음 단서를 찾아라 — ${zoneHintFor(nextClue)}`;
-  } else if (!st.doors.d_basement) obj = '모든 단서를 모았다. 지하실 철문을 열어라.';
-  else if (!st.flags.siblingMet) obj = '지하실 — 폐쇄구역 깊숙이 들어가라.';
-  else obj = '동생에게 다가가라.';
-  $('objective-text').textContent = obj;
-  $('zone-label').textContent = ZONE_NAME[st.zone] || '';
+  const obj = computeObjective(st);
+  $('objective-text').textContent = obj.text;
+  $('objective-hint').textContent = obj.hint;
+  const z = st.zone || zoneAt(state.player.x, state.player.z) || 'lobby';
+  $('zone-label').textContent = ZONE_NAME[z] || '';
+  $('chapter-label').textContent = CHAPTER_NAME[ZONE_CHAPTER[z]] || '';
+  if (state.archiveOpen) renderArchive();
 }
-function zoneHintFor(item) {
-  if (item.kind === 'key') return `열쇠: ${item.name}`;
-  return `${ZONE_NAME[item.zone]} — ${item.name}`;
+
+function renderArchive() {
+  const st = state.game;
+  const obj = computeObjective(st);
+  $('archive-objective').innerHTML = `${escapeHtml(obj.text)}<small>${escapeHtml(obj.hint)}</small>`;
+  // code digits for p6
+  const codeBox = $('archive-code'); codeBox.innerHTML = '';
+  const slots = [['보건실', 'child_drawing'], ['과학실', 'recorder'], ['음악실', 'tape'], ['도서관', 'old_letter']];
+  for (const [zoneName, clueId] of slots) {
+    const owned = st.clues.includes(clueId);
+    const it = ITEM_MAP[clueId];
+    const div = document.createElement('div'); div.className = `code-slot ${owned ? '' : 'unknown'}`;
+    div.innerHTML = `<span>${zoneName}</span><b>${owned ? it.codeDigit.digit : '?'}</b>`;
+    codeBox.appendChild(div);
+  }
+  // puzzle hints
+  const pz = $('archive-puzzles'); pz.innerHTML = '';
+  for (const pid of PUZZLE_IDS) {
+    const data = PUZZLE_DATA[pid]; const done = solve(st, pid);
+    const row = document.createElement('div'); row.className = `puzzle-row ${done ? 'done' : ''}`;
+    let extra = data.hint;
+    if (pid === 'p1' && !done) { const order = st.puzzles.p1.order.map((i) => data.desks[i]); extra += ` 현재 배치: ${order.map((d) => `${d.name}(${d.height})`).join(' → ')}`; }
+    row.innerHTML = `<b>${done ? '✔ ' : ''}${escapeHtml(data.name)}</b><em>${escapeHtml(extra)}</em>`;
+    pz.appendChild(row);
+  }
+  const clueBox = $('archive-clues'); clueBox.innerHTML = '';
+  const ownedClues = ITEMS.filter((i) => i.kind === 'clue' && st.clues.includes(i.id));
+  if (!ownedClues.length) clueBox.innerHTML = '<div class="archive-empty">아직 모은 단서가 없다.</div>';
+  for (const it of ownedClues) {
+    const div = document.createElement('div'); div.className = 'archive-item';
+    div.innerHTML = `<div class="ai-head">${escapeHtml(it.name)}<span>${escapeHtml(ZONE_NAME[it.zone])}</span></div><p>${escapeHtml(it.desc)}</p>`;
+    clueBox.appendChild(div);
+  }
+  const keyBox = $('archive-keys'); keyBox.innerHTML = '';
+  const ownedKeys = ITEMS.filter((i) => i.kind === 'key' && st.keys.includes(i.id));
+  if (!ownedKeys.length) keyBox.innerHTML = '<div class="archive-empty">아직 가진 열쇠가 없다.</div>';
+  for (const it of ownedKeys) {
+    const div = document.createElement('div'); div.className = 'archive-item';
+    div.innerHTML = `<div class="ai-head">${escapeHtml(it.name)}<span>${escapeHtml(ZONE_NAME[it.zone])}</span></div><p>${escapeHtml(it.desc)}</p>`;
+    keyBox.appendChild(div);
+  }
 }
+function openArchive() { if (state.mode !== 'play') return; state.archiveOpen = true; renderArchive(); show($('modal-archive'), true); }
+function closeArchive() { state.archiveOpen = false; show($('modal-archive'), false); }
 
 // ============================================================ mode switching
 function setMode(mode) {
   state.mode = mode;
   show($('screen-title'), mode === 'title');
-  show($('hud'), mode === 'play' || mode === 'jumpscare' || mode === 'final');
+  show($('hud'), mode === 'play' || mode === 'jumpscare' || mode === 'finale');
   show($('cutscene'), mode === 'opening' || mode === 'ending');
   show($('screen-ending'), mode === 'endingCard');
   show($('scare'), mode === 'jumpscare');
-  if (mode === 'play') document.body.classList.add('playing'); else document.body.classList.remove('playing');
+  $('cutscene').classList.toggle('final-lines', false);
+  document.body.classList.toggle('playing', mode === 'play');
+  document.body.classList.toggle('hiding', mode === 'play' && !!state.player.hidden);
+  if (mode !== 'play') clearMarkers();
 }
-function fadeTo(opacity, dur = 400) {
-  const f = $('fade');
-  f.style.transitionDuration = `${dur}ms`;
-  f.style.opacity = String(opacity);
-}
+function fadeTo(opacity, dur = 400) { const f = $('fade'); f.style.transitionDuration = `${dur}ms`; f.style.opacity = String(opacity); }
 
-// ============================================================ session / server
+// ============================================================ server session
 async function api(path, opts = {}) {
   const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
-  let data = null;
-  try { data = await res.json(); } catch (_) { data = null; }
+  let data = null; try { data = await res.json(); } catch (_) { data = null; }
   return { ok: res.ok, status: res.status, data };
 }
 async function createSession() {
@@ -221,8 +285,7 @@ async function createSession() {
   return r.data;
 }
 async function resumeSession() {
-  let token = null;
-  try { token = localStorage.getItem('horror_token'); } catch (_) {}
+  let token = null; try { token = localStorage.getItem('horror_token'); } catch (_) {}
   if (!token) return null;
   const r = await api(`/api/session/${encodeURIComponent(token)}`);
   if (!r.ok || !r.data) return null;
@@ -233,118 +296,157 @@ async function sendAction(action) {
   if (!state.session) return { ok: false, message: '세션이 없다.' };
   const token = state.session.token;
   const payload = { ...action };
-  if (payload.pos === undefined && (action.type === 'pickup' || action.type === 'openDoor' || action.type === 'sync' || action.type === 'checkpoint' || action.type === 'sibling' || action.type === 'respawn')) {
-    if (action.type === 'respawn') payload.pos = undefined;
-    else payload.pos = { x: state.player.x, z: state.player.z, yaw: state.player.yaw };
-  }
-  if (action.type === 'sync' || action.type === 'checkpoint' || action.type === 'respawn' || action.type === 'pickup' || action.type === 'openDoor') {
+  const posTypes = ['pickup', 'openDoor', 'stairs', 'p1swap', 'puzzlePick', 'puzzleCode', 'puzzleShelf', 'finale', 'sync', 'checkpoint'];
+  if (payload.pos === undefined && posTypes.includes(action.type)) payload.pos = { x: state.player.x, z: state.player.z, yaw: state.player.yaw };
+  if (['sync', 'checkpoint', 'pickup', 'openDoor', 'stairs', 'p1swap', 'puzzlePick', 'puzzleCode', 'puzzleShelf', 'finale'].includes(action.type)) {
     payload.playSeconds = Math.round(state.game.playSeconds);
-    if (action.type !== 'respawn') payload.mental = Math.round(state.game.mental);
+    payload.mental = Math.round(state.game.mental);
   }
   let r;
-  try {
-    r = await api(`/api/session/${encodeURIComponent(token)}/action`, { method: 'POST', body: JSON.stringify(payload) });
-  } catch (_) {
-    return { ok: false, status: 0, code: 'NETWORK', message: '서버와의 연결이 끊어졌다. 잠시 후 다시 시도해라.' };
-  }
+  try { r = await api(`/api/session/${encodeURIComponent(token)}/action`, { method: 'POST', body: JSON.stringify(payload) }); }
+  catch (_) { return { ok: false, status: 0, code: 'NETWORK', message: '서버와의 연결이 끊어졌다.' }; }
   if (!r.ok) {
     const d = r.data || {};
-    if (d.code === 'INVALID_POSITION' && d.state) {
-      // server rejected our position — snap back to the authoritative state
-      applyServerState(normalizeState(d.state));
-    }
+    if (d.code === 'INVALID_POSITION' && d.state) applyServerState(normalizeState(d.state));
     return { ok: false, status: r.status, code: d.code, message: d.message || '알 수 없는 오류' };
   }
   return { ok: true, data: r.data };
 }
 function applyServerState(st) {
   state.game = st;
-  state.player.x = st.position.x;
-  state.player.z = st.position.z;
+  if (state.player.hidden) { state.player.hidden = null; $('hidden-overlay').classList.remove('on'); document.body.classList.remove('hiding'); }
+  state.player.x = st.position.x; state.player.z = st.position.z;
   if (Number.isFinite(st.position.yaw)) state.player.yaw = st.position.yaw;
-  // restore doors / clues visuals
-  for (const d of DOORS) { if (st.doors[d.id]) school.setDoorOpen(d.id, true); }
+  for (const d of DOORS) if (st.doors[d.id]) school.setDoorOpen(d.id, true);
   school.restoreClues(st.clues, st.keys);
+  school.setP1Order(st.puzzles.p1.order);
+  if (st.puzzles.p1.solved) school.setBlackboardSolved();
+  if (state.local.curtainOpened) school.setCurtain(true);
+  if (st.clues.includes('note_dark')) { state.local.anomaly = true; school.setCorridorAnomaly(true); }
+  syncGhostsFromState();
   updateHud();
 }
-
-// ============================================================ game flow
-async function startNewGame(skipOpening = false) {
-  try {
-    fadeTo(0, 0);
-    await createSession();
-  } catch (e) {
-    toast('서버에 연결할 수 없다. 잠시 후 다시 시도해라.', 5000);
-    return;
+function syncGhostsFromState() {
+  const st = state.game;
+  // teacher stands at the blackboard until puzzle 1 is solved
+  const teacher = state.ghosts.teacher;
+  if (st.puzzles.p1.solved) setGhostHidden(teacher);
+  else setGhostVisible(teacher, 'watcher', GHOST_DEFS.teacher.spawn[0], GHOST_DEFS.teacher.spawn[1], 0);
+  // tube ghost lives inside one of the science tubes
+  setGhostVisible(state.ghosts.tube, 'deceiver', TUBE_POSITIONS[0][0], TUBE_POSITIONS[0][1], 0);
+  // announcer in the booth
+  setGhostVisible(state.ghosts.announcer, 'voice', GHOST_DEFS.announcer.spawn[0], GHOST_DEFS.announcer.spawn[1], 0);
+  // librarian patrolling (only once the library is reachable)
+  if (st.doors.d_library) { setGhostVisible(state.ghosts.librarian, 'patrol', GHOST_DEFS.librarian.spawn[0], GHOST_DEFS.librarian.spawn[1], 0); }
+  else setGhostHidden(state.ghosts.librarian);
+  // pianist
+  if (st.doors.d_music) setGhostVisible(state.ghosts.pianist, 'idle', GHOST_DEFS.pianist.spawn[0], GHOST_DEFS.pianist.spawn[1], Math.PI);
+  else setGhostHidden(state.ghosts.pianist);
+  // mirror & underbed stay hidden until scripted
+  setGhostHidden(state.ghosts.mirror); setGhostHidden(state.ghosts.underbed); setGhostHidden(state.ghosts.child);
+}
+function setGhostVisible(g, mode, x, z, yaw) {
+  g.mode = mode; g.x = x; g.z = z; g.yaw = yaw; g.g.root.visible = true; g.g.root.position.set(x, 0, z); g.g.root.rotation.y = yaw;
+}
+function setGhostHidden(g) { g.mode = 'hidden'; g.g.root.visible = false; g.lostTimer = 0; g.chaseTime = 0; g.stuck = 0; }
+function resetAllGhosts() {
+  for (const id in state.ghosts) {
+    const g = state.ghosts[id];
+    g.x = g.def.spawn[0]; g.z = g.def.spawn[1]; g.yaw = g.def.yaw;
+    g.wp = 0; g.lostTimer = 0; g.chaseTime = 0; g.stuck = 0; g.lookTimer = 0; g.stepT = 0; g.ignoreT = 0;
+    if (id === 'mirror') g.g.root.visible = false;
+    setGhostHidden(g);
   }
-  applyServerState(createInitialState());
-  state.player.stamina = 100; state.player.hidden = null; state.player.pitch = 0;
-  resetAllGhosts();
-  state.fear = 0;
-  if (skipOpening) { await afterOpening(); } else { startOpening(); }
+  syncGhostsFromState();
 }
 
+// ============================================================ flow
+async function startNewGame(skipOpening = false) {
+  try { fadeTo(0, 0); await createSession(); } catch (e) { toast('서버에 연결할 수 없다. 잠시 후 다시 시도해라.', 5000); return; }
+  state.local = { curtainOpened: false, mirrorStage: 0, p1Selected: null, anomaly: false, stairStage: 0, stairYawStart: 0, seenSpecials: {}, readLog: false, annTimer: 8, hintT: 0, lastZone: null, pickupTimes: {}, teacherWarned: false, ambientT: 3 };
+  state.visited = new Set(); state.fear = 0; state.lastCueIdx = -1;
+  applyServerState(createInitialState());
+  state.player.stamina = 100; state.player.hidden = null; state.player.pitch = 0;
+  resetAllGhosts(); school.setBasementLights(true); school.setStairShadows(0); school.setCurtain(false); school.setMirrorGaze(0);
+  if (skipOpening) await afterOpening(); else startOpening();
+}
 function startOpening() {
   show($('screen-title'), false);
   state.cutscene = { type: 'opening', t: 0, dur: FAST ? opening.fastDuration : opening.duration, done: false };
+  state.lastCueIdx = -1;
   setMode('opening');
-  $('cut-skip').textContent = '건너뛰기';
+  $('cut-skip').textContent = '건너뛰기'; $('cut-part').textContent = 'PART 1 · 도입부'; $('cut-part').classList.add('show');
   document.body.classList.remove('playing');
   audio.resume(); audio.startAmbient();
-  audio.whisper(1.4, 0.12);
 }
 async function afterOpening() {
   const r = await sendAction({ type: 'opening' });
   if (r.ok && r.data && r.data.state) state.game = normalizeState(r.data.state);
-  $('cut-subtitle').classList.remove('show');
-  $('cut-chapter').classList.remove('show');
-  setMode('play');
-  updateHud();
-  lastTime = performance.now();
-  toast('현관 로비. 축축한 공기와 함께 안쪽에서 작은 발소리가 들린다…', 4200);
-  // first whisper stinger
-  setTimeout(() => { if (state.mode === 'play') audio.whisper(1.5, 0.14); }, 1400);
+  $('cut-subtitle').classList.remove('show'); $('cut-chapter').classList.remove('show'); $('cut-part').classList.remove('show');
+  setMode('play'); updateHud(); lastTime = performance.now();
+  fadeTo(0, 600);
+  setTimeout(() => { if (state.mode === 'play') { audio.doorCreak(); audio.whisper(1.6, 0.16); } }, 900);
+  onEnterZone('lobby', true);
 }
-
+function startFinale() {
+  // lights go out in the locked room → "형." → PART 3
+  state.finale = { t: 0, dur: FAST ? 1.8 : 3.4 };
+  setMode('finale');
+  document.body.classList.remove('playing');
+  school.setBasementLights(false);
+  audio.lightsOut(); audio.jumpscare();
+  $('cutscene').classList.remove('hidden');
+  $('cut-part').textContent = 'PART 3 · 결말'; $('cut-part').classList.add('show');
+  $('cut-scene')?.remove();
+  setSubtitle('…', null);
+}
+function updateFinale(dt, t) {
+  const f = state.finale; if (!f) return;
+  f.t += dt; const p = Math.min(1, f.t / f.dur);
+  camera.position.set(state.player.x, 1.45 - p * 0.3, state.player.z);
+  camera.lookAt(249.7, 0.62, -4.5);
+  updateFlashlight(dt, t); school.update(dt, t, camera.position);
+  renderer.render(scene, camera);
+  if (p > 0.45 && !f.typed) { f.typed = true; setSubtitle('형.', null); audio.childWhisper(); audio.groan(0.18, 1.4); }
+  if (p > 0.8) fadeTo(Math.min(1, (p - 0.8) / 0.15), 120);
+  if (p >= 1 && !f.exited) { f.exited = true; state.finale = null; startEndingCutscene(); fadeTo(0, 0); }
+}
 function startEndingCutscene() {
   state.cutscene = { type: 'ending', t: 0, dur: FAST ? ending.fastDuration : ending.duration, done: false };
+  state.lastCueIdx = -1;
   setMode('ending');
+  $('cut-part').textContent = 'PART 3 · 결말'; $('cut-part').classList.add('show');
   $('cut-skip').textContent = '건너뛰기';
+  document.body.classList.remove('playing');
 }
 async function finishEnding() {
-  $('cut-subtitle').classList.remove('show');
+  $('cut-subtitle').classList.remove('show'); $('cut-part').classList.remove('show'); $('cut-chapter').classList.remove('show');
   const r = await sendAction({ type: 'ending' });
   if (r.ok && r.data && r.data.state) state.game = normalizeState(r.data.state);
-  setMode('endingCard');
-  fadeTo(0, 600);
+  setMode('endingCard'); fadeTo(0, 600);
   const st = state.game;
   $('ending-code').textContent = state.session ? state.session.code : '—';
   $('ending-time').textContent = formatTime(st.playSeconds);
-  $('ending-clues').textContent = `${st.clues.length} / ${ITEMS.filter((i) => i.kind === 'clue').length}`;
+  $('ending-clues').textContent = `${st.clues.length} / ${CLUE_IDS.length}`;
   audio.stopAmbient();
-  $('ending-msg').textContent = '“오빠, 이제 나를 놓아줘…”';
 }
 function formatTime(s) { const m = Math.floor(s / 60), sec = Math.floor(s % 60); return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`; }
-
 function goTitle() {
   setMode('title');
   state.player.x = START.x; state.player.z = START.z; state.player.yaw = START.yaw; state.player.pitch = 0;
-  audio.stopAmbient();
-  fadeTo(0, 300);
-  refreshResumeButton();
+  audio.stopAmbient(); fadeTo(0, 300); refreshResumeButton();
+  $('cut-part').classList.remove('show');
 }
 async function refreshResumeButton() {
-  const info = $('resume-info');
-  const btn = $('btn-resume');
-  let savedToken = null;
-  try { savedToken = localStorage.getItem('horror_token'); } catch (_) {}
+  const info = $('resume-info'), btn = $('btn-resume');
+  let savedToken = null; try { savedToken = localStorage.getItem('horror_token'); } catch (_) {}
   if (!savedToken || !/^[a-f0-9]{32}$/.test(savedToken)) { btn.disabled = true; info.textContent = ''; return; }
   try {
     const r = await api('/api/session/' + encodeURIComponent(savedToken));
     if (r.ok && r.data && r.data.state) {
-      const st = r.data.state;
+      const st = normalizeState(r.data.state);
       btn.disabled = false;
-      info.textContent = `이어하기 · 단서 ${st.clues.length}/7 · ${ZONE_NAME[st.zone] || ''} · 코드 ${r.data.code}${st.flags.endingSeen ? ' · 엔딩 완료' : ''}`;
+      info.textContent = `이어하기 · 단서 ${st.clues.length}/${CLUE_IDS.length} · 퍼즐 ${PUZZLE_IDS.filter((p) => solve(st, p)).length}/6 · ${ZONE_NAME[st.zone] || ''} · 코드 ${r.data.code}${st.flags.endingSeen ? ' · 엔딩 완료' : ''}`;
     } else { btn.disabled = true; info.textContent = ''; }
   } catch (_) { btn.disabled = true; }
 }
@@ -352,186 +454,910 @@ async function resumeGame() {
   try {
     const data = await resumeSession();
     if (!data) { toast('이어할 세이브가 없다.'); return; }
+    state.local = { curtainOpened: !!(data.state.flags && data.state.flags.curtainOpened), mirrorStage: 0, p1Selected: null, anomaly: !!data.state.clues?.includes('note_dark'), stairStage: 0, stairYawStart: 0, seenSpecials: {}, readLog: false, annTimer: 8, hintT: 0, lastZone: null, pickupTimes: {}, teacherWarned: false, ambientT: 3 };
+    state.visited = new Set([data.state.zone]);
     applyServerState(normalizeState(data.state));
     state.player.stamina = 100; state.player.pitch = 0; state.player.hidden = null;
-    resetAllGhosts();
-    // re-activate ghosts that should already be roaming
-    const st = state.game;
-    if (st.clues.includes('diary1')) activateGhost('longhair', 'patrol');
-    if (st.clues.includes('flashlight')) activateGhost('necksnap', 'patrol');
-    if (st.clues.includes('diary3')) activateGhost('shadow', 'patrol');
-    if (st.flags.siblingMet) { state.player.x = state.game.position.x; state.player.z = state.game.position.z; }
-    fadeTo(0, 200);
-    setMode('play');
-    updateHud();
-    lastTime = performance.now();
+    resetAllGhosts(); school.setBasementLights(!data.state.flags?.finaleSeen); school.setStairShadows(0); school.setCurtain(state.local.curtainOpened); school.setMirrorGaze(0);
+    fadeTo(0, 200); setMode('play'); updateHud(); lastTime = performance.now();
+    onEnterZone(state.game.zone, true);
     toast('저장된 지점에서 이어한다.', 2600);
   } catch (e) { toast('이어하기 실패'); }
 }
 
-// ============================================================ ghosts
-function resetAllGhosts() {
-  for (const id in state.ghosts) {
-    const g = state.ghosts[id];
-    g.x = g.def.spawn[0]; g.z = g.def.spawn[1]; g.yaw = g.def.yaw;
-    g.wp = 0; g.lostTimer = 0; g.chaseTime = 0; g.stuck = 0;
-    if (id === 'sibling') { g.mode = 'final'; g.g.root.visible = true; g.g.setJaw(0.2); }
-    else { g.mode = 'hidden'; g.g.root.visible = false; }
-    g.g.root.position.set(g.x, 0, g.z);
-    g.g.root.rotation.y = g.yaw;
-    g.g.headPivot.rotation.set(id === 'necksnap' ? 0.12 : 0, 0, id === 'necksnap' ? 1.12 : 0);
+// ============================================================ zone entry monologues & scripted ambience
+const ZONE_MONO = {
+  lobby: '현관은 텅 비어 있다. 신발장 곁에 노란 장난감이 굴러다니고, 낡은 안내판이 벽에 기대어 있다. 복도 안쪽에서 작은 발소리가 들린 듯하다…',
+  classroom: '책상이 여섯 개 놓여 있다. 칠판 앞에 교복 차림의 남자가 서 있다. 고개만 천천히… 아직 나를 보고 있지는 않다. 책상마다 이름과 키가 적혀 있다.',
+  office: '모니터가 켜져 있다. 아무도 없는데. 책상마다 서류가 흩어져 있고, 동쪽 벽에 열쇠함이 걸려 있다.',
+  infirmary: '소독약 냄새가 진동한다. 침대 두 개와 커튼. 커튼 뒤에서 작은 목소리가 들린다. “나도 같이 놀고 싶어.”',
+  bathroom: '축축한 물 냄새. 세면대 위 거울 세 개. 거울 속에… 나 말고 다른 것이 비친다.',
+  corridor2: '계단을 올라오니 교실 번호가 201, 202, 203. 복도 끝에 작은 아이가 서 있다. 눈을 깜빡이면 — 사라질 것이다.',
+  science: '유리관 세 개와 시약 냄새. 서쪽 벽에 해·달·별이 그려진 거울 장치가 걸려 있다. 유리관 속에… 사람 형체가 들어 있다.',
+  library: '책장 사이가 미로 같다. 높은 책장, 중간 책장, 그리고 바닥에 닿을 듯 낮은 책장. 어디선가 책을 넘기는 소리가 들린다.',
+  stair3: '3층 계단. 발소리가 하나… 둘… 점점 겹쳐진다. 뒤를 돌아보면 아무도 없고, 계단 아래 그림자가 하나씩 늘어난다.',
+  music: '피아노 앞에 아이가 앉아 있다. 등을 보이고. 소리만 듣고 고개를 돌린다. 발소리를 죽여야 한다.',
+  broadcast: '삐— 잡음. 스피커에서 안내 방송이 흘러나온다. “아직 찾지 못한 학생이 있습니다… 찾으러 오지 마세요.”',
+  basement: '지하 창고. 벽마다 아이의 크레용 그림이 붙어 있다. 전부 — 동생의 눈만 검게 칠해져 있다. 안쪽에 철문 하나가 보인다.'
+};
+function onEnterZone(zone, force = false) {
+  if (!zone) return;
+  if (state.local.lastZone === zone && !force) return;
+  state.local.lastZone = zone;
+  if (!state.visited.has(zone)) {
+    state.visited.add(zone);
+    if (ZONE_MONO[zone]) dialogue(ZONE_MONO[zone], ZONE_NAME[zone], 7000);
+    if (zone === 'corridor2') triggerCorridorAnomaly();
+    if (zone === 'stair3') { state.local.stairStage = 1; state.local.stairYawStart = state.player.yaw; school.setStairShadows(1); audio.multiFootsteps(4, 0.34, 0.22); setTimeout(() => { if (state.mode === 'play') audio.multiFootsteps(5, 0.3, 0.26); }, 2600); }
+    if (zone === 'basement') { audio.broadcastChime(); audio.groan(0.1, 2.0); }
+  }
+  updateHud();
+}
+function triggerCorridorAnomaly() {
+  if (state.local.anomaly) return;
+  state.local.anomaly = true;
+  // corridor end child silhouette vanishes; numbers change 201,203,201; a note is left behind
+  const px = state.player.x;
+  silhouette.position.set(96.5, 0, -0.2); silhouette.rotation.y = -Math.PI / 2; silhouette.visible = true;
+  audio.childGiggle(0.12); audio.whisper(1.6, 0.18);
+  setTimeout(() => { silhouette.visible = false; school.setCorridorAnomaly(true); audio.flicker = 1; audio.stinger(); dialogue('복도 끝의 아이가 사라졌다. 번호판이 201, 203, 201로 바뀌어 있다. 바닥에 쪽지 한 장이 떨어졌다.', '관찰', 5200); state.fear = Math.max(state.fear, 0.35); }, 1500);
+  void px;
+}
+function onPickupTrigger(id) {
+  const st = state.game;
+  if (id === 'toy') {
+    // corridor-end child silhouette
+    silhouette.position.set(-18.8, 0, 0.2); silhouette.rotation.y = Math.PI / 2; silhouette.visible = true;
+    audio.childGiggle(0.1);
+    setTimeout(() => { if (silhouette.visible) { silhouette.visible = false; audio.whisper(1.4, 0.16); } }, 1500);
+    dialogue('노란 장난감이다. 동생이 늘 쥐고 다니던… 복도 끝에 작은 그림자가 서 있다가, 눈을 깜빡이자 사라졌다.', '형', 5200);
+  } else if (id === 'signboard') dialogue('세마고등학교 안내도. 2층은 과학실·도서관, 3층은 음악실·방송실, 지하는 창고. 계단은 각각 열쇠가 있어야 열린다.', '형', 5600);
+  else if (id === 'student_record') dialogue('찢어진 학생 기록: “이 아이는 다른 아이들과 조금 다르게 세상을 경험한다.” 이름만 도려내져 있다.', '형', 5200);
+  else if (id === 'child_drawing') {
+    dialogue('침대 밑에서 나온 크레용 그림. 웃는 아이 셋. 그림 아래에 “3”이라고 눌러 쓴 자국이 있다.', '형', 5200);
+    // lurker peeks from under the bed
+    const ub = state.ghosts.underbed; setGhostVisible(ub, 'script', 4.4, -8.3, Math.PI / 2);
+    audio.childWhisper(); state.fear = Math.max(state.fear, 0.4);
+    setTimeout(() => { if (state.ghosts.underbed.mode === 'script') setGhostHidden(state.ghosts.underbed); }, 1400);
+  } else if (id === 'recorder') {
+    dialogue('녹음기 재생 버튼을 눌렀다. “……형, 나 여기 있어.” 옆면에 그림 세 장이 붙어 있다.', '녹음기', 6000);
+    audio.tone({ type: 'sine', f0: 520, f1: 460, dur: 1.2, vol: 0.08, toDelay: true }); audio.childWhisper();
+  } else if (id === 'old_letter') dialogue('“나는 태어날 때부터 앞을 볼 수 없었지만, 늘 곁에 있던 형을 가장 좋아했어.” 한 장짜리 편지다.', '편지', 6000);
+  else if (id === 'tape') { dialogue('카세트테이프. “형이 나를 찾으러 왔으면 좋겠다. 나 혼자 있는 건 싫어.” 라벨에 악기 세 개가 그려져 있다.', '테이프', 6000); }
+  else if (id === 'student_list') {
+    dialogue('“1학년 3반 이서윤…” 그리고 맨 아래, 지워지지 않은 이름 하나. “이서준 (5세)”. 형의 이름 옆에 동생의 이름이 나란히 적혀 있다.', '형', 6200);
+    audio.broadcastChime(); audio.speakerStatic(1.6, 0.1);
+  } else if (id === 'key_basement') toast('지하 창고 열쇠를 얻었다. 1층 복도 동쪽 끝의 철문으로 가자.', 4200);
+  else if (id === 'back_picture') {
+    dialogue('그림 뒷면. 크레용으로 눌러 쓴 글씨 — “형은 나를 기억할까?” …전등이 꺼진다.', '형', 4200);
+    setTimeout(() => { if (state.mode === 'play') triggerFinale(); }, 1400);
+  } else if (ITEM_MAP[id]?.kind === 'key') toast(`[열쇠] ${ITEM_MAP[id].name} — ${ITEM_MAP[id].desc}`, 4200);
+}
+function triggerFinale() {
+  sendAction({ type: 'finale' }).then((r) => {
+    if (r.ok && r.data?.state) { state.game = normalizeState(r.data.state); }
+    startFinale();
+  });
+}
+
+// ============================================================ direct-touch interaction system
+function projectAnchor(v) {
+  const w = window.innerWidth, h = window.innerHeight;
+  const p = v.clone().project(camera);
+  if (p.z > 1 || p.z < -1) return null;
+  const x = (p.x * 0.5 + 0.5) * w, y = (-p.y * 0.5 + 0.5) * h;
+  if (x < -40 || x > w + 40 || y < -40 || y > h + 40) return null;
+  return { x, y };
+}
+function segIntersects(ax, az, bx, bz, cx, cz, dx, dz) {
+  const d1 = (bx - ax) * (cz - az) - (bz - az) * (cx - ax);
+  const d2 = (bx - ax) * (dz - az) - (bz - az) * (dx - ax);
+  const d3 = (dx - cx) * (az - cz) - (dz - cz) * (ax - cx);
+  const d4 = (dx - cx) * (bz - cz) - (dz - cz) * (bx - cx);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+function hasLOS(px, pz, ax, az) {
+  if (Math.abs(px - ax) > 30) return false; // different floors
+  for (const w of WALLS) {
+    const [x1, z1] = w.a, [x2, z2] = w.b;
+    if (Math.abs(x1 - px) > 30) continue; // other floor
+    if (segIntersects(px, pz, ax, az, x1, z1, x2, z2)) return false;
+  }
+  // closed doors block sight through doorways
+  for (const d of DOORS) {
+    if (state.game.doors[d.id]) continue;
+    const r = d.innerBlock || d.doorway;
+    const seg = d.orientation === 'x'
+      ? [r[0] + 0.05, (r[1] + r[3]) / 2, r[2] - 0.05, (r[1] + r[3]) / 2]
+      : [(r[0] + r[2]) / 2, r[1] + 0.05, (r[0] + r[2]) / 2, r[3] - 0.05];
+    if (Math.abs(seg[0] - px) > 30) continue;
+    if (segIntersects(px, pz, ax, az, seg[0], seg[1], seg[2], seg[3])) return false;
+  }
+  return true;
+}
+
+function collectCandidates() {
+  const st = state.game, p = state.player;
+  const zone = zoneAt(p.x, p.z) || st.zone;
+  const list = [];
+  const add = (o) => { if (o.anchor && o.anchor.distanceToSquared) { list.push(o); } };
+  const d2 = (ax, az) => Math.hypot(p.x - ax, p.z - az);
+  // ---- items
+  for (const it of ITEMS) {
+    if (st.clues.includes(it.id) || st.keys.includes(it.id)) continue;
+    if (it.zone !== zone) continue;
+    if (d2(it.pos[0], it.pos[1]) > INTERACT_RADIUS.pickup) continue;
+    const chk = canPickup(st, it.id);
+    add({
+      key: `item:${it.id}`, kind: 'item', id: it.id, anchor: school.anchors[it.id], radius: INTERACT_RADIUS.pickup,
+      label: chk.ok ? `눌러서 줍기 — ${it.name}` : `잠김 — ${it.name}`, hint: chk.ok ? '' : chk.message,
+      iconName: it.kind === 'key' ? 'key' : 'tap', enabled: chk.ok, hold: false
+    });
+  }
+  // ---- doors
+  for (const d of DOORS) {
+    if (st.doors[d.id]) continue;
+    if (d2(d.center[0], d.center[1]) > INTERACT_RADIUS.door) continue;
+    const chk = canOpenDoor(st, d.id);
+    add({
+      key: `door:${d.id}`, kind: 'door', id: d.id, anchor: school.anchors[d.id], radius: INTERACT_RADIUS.door,
+      label: chk.ok ? `눌러서 열기 — ${d.name}` : `잠김 — ${d.name}`, hint: chk.ok ? '' : chk.message,
+      iconName: chk.ok ? 'door' : 'lock', enabled: chk.ok, hold: false
+    });
+  }
+  // ---- stairs
+  for (const s of STAIRS) {
+    if (s.fromZone !== zone) continue;
+    if (d2(s.pos[0], s.pos[1]) > INTERACT_RADIUS.stairs) continue;
+    const chk = canTakeStairs(st, s.id);
+    add({
+      key: `stairs:${s.id}`, kind: 'stairs', id: s.id, anchor: school.anchors[s.id], radius: INTERACT_RADIUS.stairs,
+      label: chk.ok ? `눌러서 이동 — ${s.name}` : `잠김 — ${s.name}`, hint: chk.ok ? '' : chk.message,
+      iconName: chk.ok ? 'stairs' : 'lock', enabled: chk.ok, hold: false
+    });
+  }
+  // ---- puzzle spots (unsolved only)
+  for (const sp of PUZZLE_SPOTS) {
+    if (sp.zone !== zone) continue;
+    if (solve(st, sp.puzzle)) continue;
+    if (d2(sp.pos[0], sp.pos[1]) > sp.radius) continue;
+    let label = sp.label, iconName = 'puzzle', enabled = true;
+    if (sp.kind === 'p1desk') {
+      const order = st.puzzles.p1.order;
+      const deskIdx = order[sp.slot];
+      const desk = PUZZLE_DATA.p1.desks[deskIdx];
+      const selected = state.local.p1Selected;
+      if (selected == null) label = `눌러서 선택 — ${desk.name} (${desk.height}cm)`;
+      else if (selected === sp.slot) label = `선택 해제 — ${desk.name} (${desk.height}cm)`;
+      else label = `자리 바꾸기 — ${desk.name} (${desk.height}cm)`;
+      iconName = selected === sp.slot ? 'tap' : 'puzzle';
+    } else if (sp.kind === 'code') label = `눌러서 조작 — ${sp.label.replace(' 조작하기', '')}`;
+    else if (sp.kind === 'p3pick') label = `눌러서 조작 — 거울: ${PUZZLE_DATA.p3.labels[sp.choice]}`;
+    else if (sp.kind === 'shelf') label = `눌러서 살펴보기 — ${PUZZLE_DATA.p4.shelves[sp.choice]}`;
+    else if (sp.kind === 'inst') label = `눌러서 연주 — ${PUZZLE_DATA.p5.labels[sp.choice]}`;
+    add({ key: `puzzle:${sp.id}`, kind: 'puzzle', spot: sp, id: sp.id, anchor: school.anchors[sp.id], radius: sp.radius, label, hint: '', iconName, enabled, hold: false });
+  }
+  // ---- special observation spots
+  for (const sp of SPECIAL_SPOTS) {
+    if (sp.zone !== zone) continue;
+    if (d2(sp.pos[0], sp.pos[1]) > sp.radius) continue;
+    if (sp.id === 'mirror' && st.flags.mirrorSeen && state.local.mirrorStage >= 2 && !state.ghosts.mirror.mode.startsWith('chase')) { /* still allow */ }
+    const seen = !!state.local.seenSpecials[sp.id];
+    add({ key: `special:${sp.id}`, kind: 'special', id: sp.id, anchor: school.anchors[sp.id], radius: sp.radius, label: seen ? `다시 보기 — ${sp.label.replace(' 읽기', '')}` : `눌러서 보기 — ${sp.label}`, hint: '', iconName: 'eye', enabled: true, hold: false });
+  }
+  // ---- hide spots (press & hold 0.5s) — always marked when near so players can plan an escape
+  if (!p.hidden) {
+    for (const h of HIDE_SPOTS) {
+      if (h.zone !== zone) continue;
+      if (d2(h.pos[0], h.pos[1]) > 2.1) continue;
+      add({ key: `hide:${h.id}`, kind: 'hide', id: h.id, spot: h, anchor: school.anchors[h.id], radius: 2.1, label: `0.5초 꾹 눌러 ${h.label}`, hint: '', iconName: 'hide', enabled: true, hold: true });
+    }
+  }
+  return list;
+}
+
+function refreshMarkers() {
+  if (state.mode !== 'play' || state.player.hidden) { clearMarkers(); return; }
+  // make sure world-to-screen projection uses this frame's camera (same-frame markers)
+  camera.updateMatrixWorld();
+  camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+  const cands = collectCandidates();
+  const active = new Set();
+  for (const c of cands) {
+    const proj = projectAnchor(c.anchor);
+    if (!proj) continue;
+    if (!hasLOS(state.player.x, state.player.z, c.anchor.x, c.anchor.z)) continue;
+    active.add(c.key);
+    let m = state.markers.get(c.key);
+    if (!m) {
+      const el = document.createElement('div');
+      el.className = `marker ${c.hold ? 'hold' : 'tap'}`;
+      el.dataset.key = c.key;
+      el.innerHTML = `<svg class="ring" viewBox="0 0 76 76"><circle class="ring-bg" cx="38" cy="38" r="33"/><circle class="ring-fg" cx="38" cy="38" r="33"/></svg><span class="ico"></span><span class="m-label"></span>`;
+      $('markers').appendChild(el);
+      bindMarker(el, c);
+      m = { el, cand: c, x: proj.x, y: proj.y };
+      state.markers.set(c.key, m);
+    }
+    m.cand = c; m.x = proj.x; m.y = proj.y;
+    const el = m.el;
+    el.style.left = `${proj.x}px`; el.style.top = `${proj.y}px`;
+    el.classList.toggle('warn', !c.enabled);
+    el.classList.toggle('hold', c.hold);
+    if (m.iconName !== c.iconName) { m.iconName = c.iconName; el.querySelector('.ico').innerHTML = icon(c.iconName, 15); }
+    const lbl = c.label;
+    if (m.lbl !== lbl) { m.lbl = lbl; el.querySelector('.m-label').textContent = lbl; }
+  }
+  for (const [key, m] of state.markers) {
+    if (!active.has(key)) { m.el.remove(); state.markers.delete(key); if (state.hold && state.hold.key === key) cancelHold(); }
+  }
+  // crosshair focus: nearest marker to screen centre
+  const cx = window.innerWidth / 2, cy = window.innerHeight / 2;
+  let best = null, bd = 90;
+  for (const m of state.markers.values()) { const d = Math.hypot(m.x - cx, m.y - cy); if (d < bd) { bd = d; best = m; } }
+  state.focused = best ? best.cand.key : null;
+  $('crosshair').classList.toggle('focus', !!best);
+}
+function clearMarkers() {
+  for (const m of state.markers.values()) m.el.remove();
+  state.markers.clear(); state.focused = null; $('crosshair').classList.remove('focus');
+  cancelHold();
+}
+function findMarkerAt(x, y, slop = 46) {
+  let best = null, bd = slop;
+  for (const m of state.markers.values()) {
+    const r = m.el.getBoundingClientRect();
+    const mx = r.left + r.width / 2, my = r.top + r.height / 2;
+    const d = Math.min(Math.hypot(x - mx, y - my), Math.hypot(x - (r.left + r.width / 2), y - r.bottom + 4));
+    if (d < bd) { bd = d; best = m; }
+  }
+  return best;
+}
+function bindMarker(el, candRef) {
+  el.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const key = el.dataset.key;
+    const m = state.markers.get(key); if (!m) return;
+    m.downX = e.clientX; m.downY = e.clientY; m.moved = 0;
+    if (m.cand.hold) beginHold(key);
+  });
+  el.addEventListener('pointermove', (e) => {
+    const m = state.markers.get(el.dataset.key); if (!m || m.downX == null) return;
+    m.moved = Math.max(m.moved, Math.hypot(e.clientX - m.downX, e.clientY - m.downY));
+    if (m.moved > 12) cancelHold();
+  });
+  const up = (e) => {
+    e.stopPropagation();
+    const m = state.markers.get(el.dataset.key); if (!m) return;
+    if (state.hold && state.hold.key === el.dataset.key && !state.hold.done) cancelHold();
+    if (!m.cand.hold && m.moved <= 12) { void candRef; activateCandidate(m.cand); }
+    m.downX = null;
+  };
+  el.addEventListener('pointerup', up);
+  el.addEventListener('pointercancel', () => cancelHold());
+  el.addEventListener('pointerleave', () => { if (state.hold && state.hold.key === el.dataset.key && !state.hold.done) cancelHold(); });
+}
+
+// ---- hold 0.5s gauge
+function beginHold(key) {
+  const m = state.markers.get(key); if (!m || state.hold) return;
+  const HOLD_MS = 500;
+  m.el.classList.add('armed', 'holding');
+  const ring = m.el.querySelector('.ring-fg');
+  ring.style.strokeDashoffset = '207.3';
+  const hold = { key, start: performance.now(), dur: HOLD_MS, done: false, ring, el: m.el, raf: 0 };
+  state.hold = hold;
+  try { audio.holdTick(); } catch (_) {}
+  const tick = (now) => {
+    if (!state.hold || state.hold !== hold) return;
+    const p = Math.min(1, (now - hold.start) / hold.dur);
+    ring.style.strokeDashoffset = String(207.3 * (1 - p));
+    if (p < 1) { hold.raf = requestAnimationFrame(tick); return; }
+    hold.done = true;
+    try { audio.holdDone(); } catch (_) {}
+    const cur = state.markers.get(key);
+    const c = cur ? cur.cand : m.cand;
+    state.hold = null;
+    m.el.classList.remove('holding', 'armed');
+    if (c.kind === 'hide') enterHide(c.spot);
+    else activateCandidate(c);
+  };
+  hold.raf = requestAnimationFrame(tick);
+}
+function cancelHold() {
+  const h = state.hold; if (!h) return;
+  state.hold = null;
+  if (h.raf) cancelAnimationFrame(h.raf);
+  h.ring.style.strokeDashoffset = '207.3';
+  h.el.classList.remove('holding', 'armed');
+  if (!h.done) { try { audio.holdCancel(); } catch (_) {} }
+}
+function enterHide(spot) {
+  const p = state.player;
+  p.hidden = spot; p.stamina = Math.min(100, p.stamina + 25);
+  $('hidden-overlay').classList.add('on'); document.body.classList.add('hiding');
+  $('hidden-overlay').querySelector('.hint').textContent = `${spot.label.replace('숨기', '숨었다')} — 숨을 죽이고 기다린다. (나오려면 「나오기」를 누른다)`;
+  audio.doorCreak();
+  for (const id in state.ghosts) { const g = state.ghosts[id]; if (g.mode === 'chase' || g.mode === 'search') { g.lostTimer += 1.4; g.lastNoise = { x: p.x, z: p.z }; } }
+  clearMarkers();
+  updateHud();
+}
+function exitHide() {
+  const p = state.player; if (!p.hidden) return;
+  p.hidden = null; $('hidden-overlay').classList.remove('on'); document.body.classList.remove('hiding');
+  audio.noiseBurst({ dur: 0.2, type: 'bandpass', freq: 300, vol: 0.12 });
+  state.player.x = p.x; state.player.z = p.z;
+}
+
+async function activateCandidate(c) {
+  if (!c || state.mode !== 'play') return;
+  if (!c.enabled) { toast(c.hint || '아직 사용할 수 없다.', 3600); audio.lockRattle(); return; }
+  if (c.kind === 'item') return pickupItem(c.id);
+  if (c.kind === 'door') return openDoor(c.id);
+  if (c.kind === 'stairs') return takeStairs(c.id);
+  if (c.kind === 'puzzle') return handlePuzzleSpot(c.spot);
+  if (c.kind === 'special') return handleSpecial(c.id);
+  if (c.kind === 'hide') return enterHide(c.spot);
+}
+
+async function pickupItem(id) {
+  const r = await sendAction({ type: 'pickup', id });
+  if (!r.ok) { toast(r.message); audio.lockRattle(); return; }
+  state.game = normalizeState(r.data.state);
+  school.takeClue(id);
+  const item = ITEM_MAP[id];
+  if (item.kind === 'key') audio.keyPickup(); else if (['student_record', 'child_drawing', 'note_dark', 'old_letter', 'student_list', 'back_picture'].includes(id)) audio.paperFlip(); else audio.pickup();
+  toast(item.kind === 'clue' ? `[단서] ${item.name} — ${item.desc}` : `[열쇠] ${item.name} — ${item.desc}`, 5200);
+  updateHud(); onPickupTrigger(id);
+  if (state.local.p1Selected != null && state.mode === 'play') state.local.p1Selected = null;
+}
+async function openDoor(id) {
+  const r = await sendAction({ type: 'openDoor', id });
+  if (!r.ok) { toast(r.message); audio.lockRattle(); return; }
+  state.game = normalizeState(r.data.state);
+  school.setDoorOpen(id, false);
+  audio.unlock(); audio.doorCreak();
+  const door = DOORS.find((d) => d.id === id);
+  toast(`${door.name} 문이 열렸다.`, 2600);
+  if (id === 'd_library') syncGhostsFromState();
+  if (id === 'd_music') syncGhostsFromState();
+  if (id === 'd_locked') { audio.groan(0.16, 1.8); toast('잠긴 방 문이 삐걱거리며 열렸다…', 3200); }
+  updateHud();
+}
+async function takeStairs(id) {
+  const r = await sendAction({ type: 'stairs', id });
+  if (!r.ok) { toast(r.message); audio.lockRattle(); return; }
+  state.game = normalizeState(r.data.state);
+  state.player.x = state.game.position.x; state.player.z = state.game.position.z; state.player.yaw = state.game.position.yaw; state.player.pitch = 0;
+  audio.doorCreak(); audio.footstep(false);
+  fadeTo(1, 120); setTimeout(() => fadeTo(0, 380), 160);
+  onEnterZone(state.game.zone, true);
+  updateHud();
+}
+
+// ---- puzzle spots
+function openKeypad(pid) {
+  const data = PUZZLE_DATA[pid];
+  const len = data.code.length;
+  state.keypad = { pid, code: '', len, openT: performance.now() };
+  $('keypad-title').textContent = data.name;
+  $('keypad-msg').textContent = '';
+  let hint = data.hint;
+  if (pid === 'p6') {
+    const slots = [['보건실', 'child_drawing'], ['과학실', 'recorder'], ['음악실', 'tape'], ['도서관', 'old_letter']];
+    hint = '암호 단서: ' + slots.map(([n, cid]) => `${n} ${state.game.clues.includes(cid) ? ITEM_MAP[cid].codeDigit.digit : '?'}`).join(' · ');
+  }
+  $('keypad-hint').textContent = hint;
+  renderKeypad();
+  show($('modal-keypad'), true);
+  audio.paperFlip();
+}
+function closeKeypad() { state.keypad = null; show($('modal-keypad'), false); }
+function renderKeypad() {
+  const kp = state.keypad; if (!kp) return;
+  const disp = $('keypad-display'); disp.innerHTML = '';
+  for (let i = 0; i < kp.len; i++) {
+    const d = document.createElement('div'); d.className = 'digit' + (kp.code[i] ? '' : ' dim'); d.textContent = kp.code[i] || '·'; disp.appendChild(d);
+  }
+  const keys = $('keypad-keys');
+  if (!keys.dataset.built) {
+    keys.dataset.built = '1';
+    const layout = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '지우기', '0', '입력'];
+    for (const v of layout) {
+      const b = document.createElement('button'); b.textContent = v; b.dataset.v = v;
+      if (v === '지우기' || v === '입력') b.classList.add('wide');
+      if (v === '지우기') b.style.gridColumn = 'span 1';
+      b.addEventListener('click', () => keypadPress(v));
+      keys.appendChild(b);
+    }
   }
 }
-function activateGhost(id, mode = 'patrol') {
-  const g = state.ghosts[id];
-  g.mode = mode; g.g.root.visible = true; g.lostTimer = 0; g.chaseTime = 0; g.stuck = 0;
-  g.g.root.position.set(g.x, 0, g.z);
+function keypadPress(v) {
+  const kp = state.keypad; if (!kp || kp.busy) return;
+  // debounce duplicated pointer/click events (touch devices can fire a tap as both touch & synthetic click)
+  const now = performance.now();
+  // swallow ghost clicks from the touch that opened the keypad (click-through onto a digit)
+  if (now - kp.openT < 320) return;
+  if (kp.lastT && now - kp.lastT < 110) return;
+  kp.lastT = now;
+  if (v === '지우기') { kp.code = kp.code.slice(0, -1); $('keypad-msg').textContent = ''; audio.keypadBeep(false); }
+  else if (v === '입력') { submitKeypad(); return; }
+  else if (/^\d$/.test(v)) {
+    if (kp.code.length < kp.len) { kp.code += v; audio.keypadBeep(true); }
+    if (kp.code.length === kp.len) { renderKeypad(); submitKeypad(); return; }
+  }
+  renderKeypad();
 }
-function ghostDistance(g) { return Math.hypot(g.x - state.player.x, g.z - state.player.z); }
-
-function updateGhostAI(dt, t) {
+async function submitKeypad() {
+  const kp = state.keypad; if (!kp) return;
+  if (kp.code.length !== kp.len) { $('keypad-msg').textContent = `${kp.len}자리를 모두 입력해야 한다.`; return; }
+  if (kp.busy) return;
+  kp.busy = true;
+  const r = await sendAction({ type: 'puzzleCode', puzzle: kp.pid, code: kp.code });
+  kp.busy = false;
+  if (state.keypad !== kp) return;
+  if (!r.ok) { $('keypad-msg').textContent = r.message || '입력할 수 없다.'; audio.keypadError(); return; }
+  const ev = r.data.event;
+  state.game = normalizeState(r.data.state);
+  if (ev && ev.solved) {
+    audio.unlock(); audio.puzzleSolved(); closeKeypad();
+    onPuzzleSolved(kp.pid);
+  } else {
+    audio.keypadError();
+    $('keypad-msg').textContent = '딸깍— 자물쇠가 열리지 않는다.';
+    const disp = $('keypad-display'); disp.classList.remove('wrong'); void disp.offsetWidth; disp.classList.add('wrong');
+    kp.code = ''; renderKeypad();
+  }
+  updateHud();
+}
+async function handlePuzzleSpot(sp) {
   const st = state.game;
+  if (sp.kind === 'p1desk') {
+    const sel = state.local.p1Selected;
+    if (sel == null) { state.local.p1Selected = sp.slot; audio.holdTick(); const d = PUZZLE_DATA.p1.desks[st.puzzles.p1.order[sp.slot]]; toast(`책상 선택: ${d.name} (${d.height}cm) — 다른 책상을 누르면 자리를 바꾼다.`, 3000); refreshMarkers(); return; }
+    if (sel === sp.slot) { state.local.p1Selected = null; audio.holdCancel(); refreshMarkers(); return; }
+    const a = sel, b = sp.slot;
+    state.local.p1Selected = null;
+    audio.doorCreak();
+    const r = await sendAction({ type: 'p1swap', a, b });
+    if (!r.ok) { toast(r.message); return; }
+    state.game = normalizeState(r.data.state);
+    school.setP1Order(state.game.puzzles.p1.order);
+    audio.thud();
+    const ev = r.data.event;
+    if (ev && ev.solved) { onPuzzleSolved('p1'); }
+    else toast('책상 두 개의 자리를 바꿨다.', 1800);
+    updateHud(); refreshMarkers();
+    return;
+  }
+  if (sp.kind === 'code') { openKeypad(sp.puzzle); return; }
+  if (sp.kind === 'p3pick') {
+    const r = await sendAction({ type: 'puzzlePick', puzzle: 'p3', choice: sp.choice });
+    if (!r.ok) { toast(r.message); return; }
+    state.game = normalizeState(r.data.state);
+    // sound per symbol
+    if (sp.choice === 'sun') audio.tone({ type: 'sine', f0: 784, dur: 0.9, vol: 0.14, toDelay: true });
+    if (sp.choice === 'moon') audio.bellChime(0.16);
+    if (sp.choice === 'star') audio.tone({ type: 'sine', f0: 1568, dur: 0.7, vol: 0.1, toDelay: true });
+    const ev = r.data.event;
+    if (ev.solved) onPuzzleSolved('p3');
+    else if (ev.wrong) { audio.instrumentWrong(); toast('빛이 흩어졌다. 처음부터 다시 — 해 → 달 → 별', 2600); }
+    else toast(`거울 장치: ${ev.input.map((c) => PUZZLE_DATA.p3.labels[c]).join(' → ')} (${ev.input.length}/3)`, 2200);
+    updateHud(); refreshMarkers();
+    return;
+  }
+  if (sp.kind === 'shelf') {
+    const r = await sendAction({ type: 'puzzleShelf', shelf: sp.choice });
+    if (!r.ok) { toast(r.message); return; }
+    state.game = normalizeState(r.data.state);
+    audio.paperFlip();
+    const ev = r.data.event;
+    if (ev.solved) onPuzzleSolved('p4');
+    else { audio.noiseBurst({ dur: 0.3, type: 'bandpass', freq: 500, q: 2, vol: 0.3 }); noiseEvent(state.player.x, state.player.z, 10); toast('책들이 우르르 쏟아졌다! 큰 소리 — 사서가 들었다!', 3000); }
+    updateHud(); refreshMarkers();
+    return;
+  }
+  if (sp.kind === 'inst') {
+    const r = await sendAction({ type: 'puzzlePick', puzzle: 'p5', choice: sp.choice });
+    if (!r.ok) { toast(r.message); return; }
+    state.game = normalizeState(r.data.state);
+    if (sp.choice === 'piano') audio.pianoNote(0, 0.22, 1.6);
+    if (sp.choice === 'bell') audio.bellChime(0.24);
+    if (sp.choice === 'musicbox') audio.musicBox(0.18);
+    const ev = r.data.event;
+    if (ev.solved) onPuzzleSolved('p5');
+    else if (ev.wrong) { audio.instrumentWrong(); toast('음이 어긋났다! — 피아노 → 종 → 오르골 처음부터. (소리가 퍼졌다)', 3000); noiseEvent(state.player.x, state.player.z, 14); }
+    else toast(`연주: ${ev.input.map((c) => PUZZLE_DATA.p5.labels[c]).join(' → ')} (${ev.input.length}/3)`, 2200);
+    updateHud(); refreshMarkers();
+    return;
+  }
+}
+function onPuzzleSolved(pid) {
+  audio.puzzleSolved();
+  const data = PUZZLE_DATA[pid];
+  toast(`퍼즐 해결 — ${data.name}`, 3400);
+  if (pid === 'p1') {
+    school.setBlackboardSolved();
+    setGhostHidden(state.ghosts.teacher);
+    audio.tone({ type: 'sawtooth', f0: 220, f1: 60, dur: 1.6, vol: 0.16, toDelay: true }); audio.whisper(1.8, 0.2);
+    setTimeout(() => dialogue('칠판에 분필 글씨가 스르륵 나타났다. “아래층에 가지 마.” 고개를 돌리니 — 선생님이 사라져 있었다.', '형', 5600), 500);
+  } else if (pid === 'p2') {
+    audio.drawer();
+    setTimeout(() => dialogue('약품장이 열렸다. 안쪽에 화장실 열쇠가 걸려 있다.', '형', 3600), 400);
+  } else if (pid === 'p3') {
+    audio.drawer();
+    setTimeout(() => dialogue('빛이 모여 실험대 아래 숨겨진 서랍이 열렸다. 안에 녹음기가 있다.', '형', 4000), 400);
+    // tube ghost stops deceiving once puzzle is solved
+    state.ghosts.tube.mode = 'idle';
+  } else if (pid === 'p4') {
+    const g = state.ghosts.librarian; if (g.mode === 'patrol' || g.mode === 'search') { g.lostTimer += 2.5; }
+    setTimeout(() => dialogue('가장 낮은 책장 — 「시각」 책 사이에서 오래된 편지가 나왔다.', '형', 4000), 400);
+  } else if (pid === 'p5') {
+    const g = state.ghosts.pianist; if (g.mode === 'chase' || g.mode === 'search') { g.lostTimer += 2.5; }
+    setTimeout(() => dialogue('피아노 · 종 · 오르골이 차례로 울렸다. 피아노 밑에서 테이프가 떨어졌다. 피아노 치는 아이가 잠시 멈췄다.', '형', 4400), 400);
+  } else if (pid === 'p6') {
+    audio.unlock();
+    setTimeout(() => dialogue('철컥 — 잠긴 방 문이 열렸다.', '형', 3200), 300);
+  }
+  updateHud(); refreshMarkers();
+}
+
+// ---- special spots (observation / scripted ghosts)
+const SPECIAL_TEXT = {
+  blackboard: () => state.game.puzzles.p1.solved
+    ? '칠판 한가운데에 하얀 분필 글씨가 번져 있다. “아래층에 가지 마.”'
+    : '칠판에 분필 글씨가 있다. “우리 반 친구들은 키 순서대로 앉습니다.” 옆에 작은 글씨로 — “118, 121, 124, 127, 130, 133.”',
+  class_notice: () => '우리 반 규칙. “1. 우리 반 친구들은 키 순서대로 앉습니다. 2. 칠판 앞 선생님을 바라보지 마십시오. 3. 아래층에는 가지 마십시오.”',
+  infirmary_log: () => { state.local.readLog = true; return '투약 기록. 오전 — 3명. 점심 후 — 2명. 오후 — 1명. 페이지 아래에 작은 글씨로 “자물쇠는 이 순서대로.”'; },
+  science_poster: () => '빛과 그림자 그림. “해가 지면 달이 뜨고, 달이 지면 별이 빛난다. — 해 → 달 → 별.”',
+  library_plaque: () => '낮은 책장의 작은 안내판. “시각(視覺) — 가장 낮은 책장.”',
+  music_sheet: () => '악보판. “♪ 피아노　♪ 종　♪ 오르골 — 이 순서대로 울리면 문이 열린다.”',
+  broadcast_console: () => '모니터에 학생 명단이 떠 있다. “1학년 3반 이서윤 … 이서준 (5세).” 스피커에서는 잡음 섞인 안내 방송이 흐른다.',
+  basement_photos: () => '벽에 붙은 크레용 그림들. 우리 가족, 학교, 손잡기, 내 방, 노란 옷…… 모든 그림에서 작은 아이의 눈만 검게 덧칠되어 있다. “형은 나를 기억할까?”'
+};
+function handleSpecial(id) {
+  const st = state.game;
+  const wasSeen = state.local.seenSpecials[id];
+  state.local.seenSpecials[id] = true;
+  if (id === 'curtain') { return handleCurtain(); }
+  if (id === 'mirror') { return handleMirror(); }
+  const text = SPECIAL_TEXT[id] ? SPECIAL_TEXT[id]() : '…';
+  audio.paperFlip(); audio.whisper(0.8, 0.07);
+  dialogue(text, '관찰', 5400);
+  if (id === 'basement_photos' && !wasSeen) { state.fear = Math.max(state.fear, 0.5); audio.childGiggle(0.06); }
+  updateHud();
+}
+function handleCurtain() {
+  const g = state.ghosts.underbed;
+  const st = state.game;
+  if (!state.local.curtainOpened) {
+    state.local.curtainOpened = true;
+    school.setCurtain(true);
+    audio.whisper(1.8, 0.2);
+    dialogue('커튼을 열었다. “나도 같이 놀고 싶어.” — 커튼 뒤에 아무도 없다. 침대 밑에서 무언가 반짝인다.', '형', 4600);
+    // lurker peeks for a moment behind the bed
+    setGhostVisible(g, 'lurker', 4.4, -7.6, Math.PI);
+    audio.childGiggle(0.12); state.fear = Math.max(state.fear, 0.35);
+    setTimeout(() => { if (g.mode === 'lurker') setGhostHidden(g); }, 1300);
+    updateHud();
+  } else {
+    dialogue('커튼 뒤에는 여전히 아무도 없다. 침대 밑만 어둡다.', '형', 3000);
+  }
+}
+function handleMirror() {
+  const g = state.ghosts.mirror;
+  if (g.mode === 'chase') { dialogue('거울 속 아이가 현실로 나와 있다! 도망쳐!', '형', 2000); return; }
+  const stage = state.local.mirrorStage;
+  if (stage === 0) {
+    state.local.mirrorStage = 1;
+    school.setMirrorGaze(0.85);
+    audio.whisper(1.6, 0.2);
+    // ghost reflected standing right behind the player
+    setGhostVisible(g, 'mirrorReflect', state.player.x, state.player.z + 0.9, state.player.yaw + Math.PI);
+    dialogue('거울 속 — 내 어깨 너머로 작은 아이가 서 있다. “나도 같이 놀고 싶어.”', '형', 4200);
+    setTimeout(() => { if (state.local.mirrorStage === 1) { setGhostHidden(g); state.local.mirrorStage = 2; school.setMirrorGaze(0.35); audio.childGiggle(0.08); toast('돌아보니 아무도 없었다… 다시 거울을 보자.', 3000); } }, 1600);
+  } else if (stage === 1 || stage === 2) {
+    state.local.mirrorStage = 3;
+    setGhostVisible(g, 'mirrorReflect', 8.0, 5.2, -Math.PI / 2);
+    school.setMirrorGaze(1.0);
+    audio.stinger(); audio.childGiggle(0.14);
+    dialogue('거울 속 아이가 바로 앞까지 다가와 있다. 눈이 마주쳤다.', '형', 2600);
+    setTimeout(() => {
+      if (state.local.mirrorStage !== 3) return;
+      // emerges into the real world right beside the mirror → first full chase
+      state.game.flags.mirrorSeen = true;
+      setGhostVisible(g, 'chase', 9.2, 5.2, -Math.PI / 2);
+      g.lostTimer = 0; g.chaseTime = 0; g.stuck = 0;
+      audio.jumpscare(); state.fear = 1;
+      $('danger-vignette').classList.add('hot');
+      toast('거울 속 아이가 튀어나왔다! 달려서 탈출해라 — 2층 계단 열쇠를 챙겨라!', 4200);
+      state.local.mirrorStage = 4;
+    }, 900);
+  } else {
+    dialogue('깨진 듯 흔들리는 거울. 아무것도 비치지 않는다.', '형', 2600);
+  }
+}
+
+// ============================================================ ghost AI (difficulty medium-high)
+function ghostDist(g) { return Math.hypot(g.x - state.player.x, g.z - state.player.z); }
+function toPlayerYaw(g) { return Math.atan2(state.player.x - g.x, state.player.z - g.z); }
+function lookingAt(g, maxDist, fovCos = 0.3) {
   const p = state.player;
+  const d = ghostDist(g); if (d > maxDist) return false;
+  return true;
+}
+function noiseEvent(x, z, radius) {
+  const lib = state.ghosts.librarian;
+  if (lib.mode === 'patrol' || lib.mode === 'search') {
+    if (Math.hypot(lib.x - x, lib.z - z) <= radius + PATROLS.librarian.hear - 3) { lib.mode = 'search'; lib.lastNoise = { x, z }; lib.lostTimer = 0; if (lib.g.root.visible) { audio.stinger(); toast('어딘가에서 사서의 발소리가 빨라진다…', 2600); } }
+  }
+  const pia = state.ghosts.pianist;
+  if ((pia.mode === 'idle' || pia.mode === 'search') && Math.hypot(pia.x - x, pia.z - z) <= radius + 2 && state.game.doors.d_music) {
+    pia.mode = 'chase'; pia.lostTimer = 0; pia.chaseTime = 0; audio.pianoNote(12, 0.3, 0.8); audio.stinger(); $('danger-vignette').classList.add('hot'); toast('피아노 소리가 끊겼다 — 아이가 달려온다!', 2800);
+  }
+}
+function showLurkerSpook() { /* handled in events */ }
+
+function updateGhosts(dt, t) {
+  const st = state.game, p = state.player;
+  const zone = zoneAt(p.x, p.z) || st.zone;
   for (const id in state.ghosts) {
     const g = state.ghosts[id];
-    const ghost = g.g;
-    if (g.mode === 'hidden') { ghost.root.visible = false; continue; }
-    const d = ghostDistance(g);
-    const isSibling = id === 'sibling';
+    const gh = g.g;
+    if (g.mode === 'hidden') { gh.root.visible = false; continue; }
+    const d = ghostDist(g);
 
-    if (isSibling) {
-      // static in the cage, breathing/swaying, eyes on the player when near
-      ghost.root.position.set(SIBLING_SPAWN.x, 0, SIBLING_SPAWN.z);
-      ghost.root.rotation.y = 0;
-      if (d < 12) {
-        const lookYaw = Math.atan2(p.x - g.x, p.z - g.z) - ghost.root.rotation.y;
-        ghost.update(dt, t, { lookAtYaw: Math.max(-1, Math.min(1, lookYaw)), phase: 1.3 });
-        if (d < 6 && Math.random() < dt * 0.25) audio.childWhisper();
+    // ================= TEACHER (watcher) — classroom
+    if (id === 'teacher') {
+      if (st.puzzles.p1.solved) { setGhostHidden(g); continue; }
+      gh.root.visible = true; gh.root.position.set(GHOST_DEFS.teacher.spawn[0], 0, GHOST_DEFS.teacher.spawn[1]); gh.root.rotation.y = 0;
+      const lookYaw = d < 12 ? Math.atan2(p.x - g.x, p.z - g.z) : 0;
+      gh.update(dt, t, { lookAtYaw: Math.max(-1.1, Math.min(1.1, lookYaw)), phase: 0.4 });
+      gh.setJaw(0.1);
+      if (zone === 'classroom' && !p.hidden) {
+        // watchful pressure: mental slowly drains while in the classroom, faster when near the teacher
+        const drain = d < 4.5 ? 1.6 : 0.55;
+        st.mental = Math.max(12, st.mental - drain * dt);
+        state.fear = Math.max(state.fear, 0.42);
+        if (!state.local.teacherWarned && d < 7) { state.local.teacherWarned = true; audio.whisper(1.6, 0.18); toast('선생님의 고개가 천천히 나를 따라온다… 시선을 피해 책상을 풀자.', 4200); }
       }
       continue;
     }
 
-    for (const other of []) void other;
-    if (d > 26) { ghost.root.visible = false; ghost.update(dt, t, {}); continue; }
-    ghost.root.visible = true;
+    // ================= UNDERBED (lurker, scripted display)
+    if (id === 'underbed') {
+      gh.root.visible = true; gh.root.position.set(g.x, 0, g.z); gh.root.rotation.y = g.yaw;
+      gh.setJaw(0.3 + Math.sin(t * 5) * 0.1); gh.update(dt, t, { phase: t });
+      continue;
+    }
 
-    // --- detection
-    if (g.mode === 'patrol') {
-      if (!p.hidden) {
-        const sight = PATROLS[id].sight * g.def.sightMul * (state.flashlight ? 1.15 : 0.85);
-        let sees = false;
-        if (d < sight) {
-          const toP = Math.atan2(p.x - g.x, p.z - g.z);
-          let diff = Math.abs(((toP - g.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
-          if (diff < 1.15 || d < 2.4) sees = true;
-        }
-        if (sees) {
-          g.mode = 'chase'; g.lostTimer = 0; g.chaseTime = 0;
-          audio.stinger(); audio.whisper(1.0, 0.2);
-          $('danger-vignette').classList.add('hot');
-          toast('귀신이 너를 발견했다! 도망쳐라! (달리기) ', 2200);
-        }
+    // ================= MIRROR (reflect display / chaser)
+    if (id === 'mirror') {
+      if (g.mode === 'mirrorReflect') {
+        gh.root.visible = true; gh.root.position.set(g.x, 0, g.z); gh.root.rotation.y = Math.atan2(p.x - g.x, p.z - g.z);
+        gh.setJaw(0.35); gh.update(dt, t, { phase: t * 2 });
+        continue;
       }
-    } else if (g.mode === 'chase') {
+      if (g.mode !== 'chase') { gh.root.visible = false; continue; }
       g.chaseTime += dt;
-      if (p.hidden) { g.lostTimer += dt * 2.2; }
-      else if (d > PATROLS[id].sight * 1.55) g.lostTimer += dt;
-      else g.lostTimer = Math.max(0, g.lostTimer - dt * 0.6);
-      if (g.lostTimer > 2.6) {
-        g.mode = 'patrol'; $('danger-vignette').classList.remove('hot');
+      // detect lost
+      if (p.hidden) g.lostTimer += dt * 1.4;
+      else if (zone !== 'bathroom' || d > 13.5) g.lostTimer += dt;
+      else g.lostTimer = Math.max(0, g.lostTimer - dt * 0.7);
+      if (g.lostTimer > 2.4) { giveUpGhost(g); continue; }
+      if (!p.hidden) {
+        const dx = p.x - g.x, dz = p.z - g.z, dd = Math.hypot(dx, dz) || 1;
+        if (dd > 0.8) {
+          const step = 3.55 * dt;
+          const res = moveWithCollision(st, g.x, g.z, (dx / dd) * step, (dz / dd) * step, 0.28, 0.06);
+          if (Math.hypot(res.x - g.x, res.z - g.z) < step * 0.2) g.stuck += dt; else g.stuck = Math.max(0, g.stuck - dt);
+          g.x = res.x; g.z = res.z;
+        }
+        const ty = Math.atan2(dx, dz); let dy = ((ty - g.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI; g.yaw += dy * Math.min(1, dt * 7);
+        st.mental = Math.max(5, st.mental - 3.4 * dt);
       }
+      gh.root.visible = true; gh.root.position.set(g.x, 0, g.z); gh.root.rotation.y = g.yaw;
+      gh.setJaw(0.55 + Math.sin(t * 10) * 0.25); gh.headPivot.rotation.z = Math.sin(t * 18) * 0.08;
+      gh.update(dt, t, { lookAtYaw: 0, phase: g.chaseTime * 2 });
+      g.stepT -= dt; if (g.stepT <= 0) { g.stepT = 0.34; audio.ghostStep(0.2); }
+      g.whisperT -= dt; if (g.whisperT <= 0) { g.whisperT = 1.6 + Math.random() * 1.6; if (Math.random() < 0.4) audio.childGiggle(0.07); else audio.whisper(1.0, 0.16); }
+      if (g.mode === 'chase' && !p.hidden && d < 1.05 && state.mode === 'play') { catchPlayer('mirror'); return; }
+      continue;
     }
 
-    // --- movement
-    let speed = 0, tx = g.x, tz = g.z;
-    if (g.mode === 'patrol') {
-      const pts = PATROLS[id].points;
-      const wp = pts[g.wp];
-      const dx = wp[0] - g.x, dz = wp[1] - g.z;
-      const dd = Math.hypot(dx, dz);
-      if (dd < 0.25) { g.wp = (g.wp + 1) % pts.length; }
-      else { tx = wp[0]; tz = wp[1]; speed = PATROLS[id].speed; }
-    } else if (g.mode === 'chase') {
-      const dx = p.x - g.x, dz = p.z - g.z;
-      const dd = Math.hypot(dx, dz);
-      if (dd > 0.75) { tx = p.x; tz = p.z; speed = PATROLS[id].chaseSpeed; }
-    }
-    if (speed > 0) {
-      const dx = tx - g.x, dz = tz - g.z;
-      const dd = Math.hypot(dx, dz) || 1;
-      const step = speed * dt;
-      const res = moveWithCollision(st, g.x, g.z, (dx / dd) * step, (dz / dd) * step, 0.26, 0.08);
-      if (Math.hypot(res.x - g.x, res.z - g.z) < step * 0.15) g.stuck += dt; else g.stuck = Math.max(0, g.stuck - dt);
-      g.x = res.x; g.z = res.z;
-      const targetYaw = Math.atan2(dx, dz);
-      let dyaw = ((targetYaw - g.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
-      g.yaw += dyaw * Math.min(1, dt * 5);
-      if (g.stuck > 2.2 && g.mode === 'chase') { g.mode = 'patrol'; g.stuck = 0; $('danger-vignette').classList.remove('hot'); }
-    }
-    ghost.root.position.set(g.x, 0, g.z);
-    ghost.root.rotation.y = g.yaw;
-
-    // look at player during chase
-    const lookYaw = g.mode === 'chase' ? Math.atan2(p.x - g.x, p.z - g.z) - g.yaw : 0;
-    let jaw = 0.08;
-    if (g.mode === 'chase') jaw = 0.45 + Math.sin(t * 6) * 0.2;
-    if (id === 'student') jaw = Math.max(jaw, 0.5);
-    ghost.setJaw(jaw);
-    const opts = { lookAtYaw: Math.max(-1.2, Math.min(1.2, lookYaw)), phase: g.wp * 1.1 };
-    ghost.root.userData.baseY = 0;
-    ghost.update(dt, t, opts);
-
-    // proximity whisper
-    g.whisperT -= dt;
-    if (g.whisperT <= 0) {
-      g.whisperT = 3 + Math.random() * 4;
-      if (d < 9) audio.whisper(1.0 + Math.random(), 0.08 + Math.max(0, (9 - d) / 9) * 0.16);
+    // ================= TUBE (deceiver)
+    if (id === 'tube') {
+      gh.root.visible = true; gh.root.position.set(g.x, 0, g.z); gh.root.rotation.y = Math.atan2(p.x - g.x, p.z - g.z);
+      gh.setJaw(0.5 + Math.sin(t * 3) * 0.12); gh.update(dt, t, { phase: t * 0.6 });
+      if (st.puzzles.p3.solved) { g.mode = 'idle'; continue; }
+      if (zone !== 'science' || p.hidden) { g.lookTimer = 0; continue; }
+      // is the player looking straight at it?
+      const dx = g.x - p.x, dz = g.z - p.z, dd = Math.hypot(dx, dz) || 1;
+      const fwdX = -Math.sin(p.yaw), fwdZ = -Math.cos(p.yaw);
+      const facing = (dx / dd) * fwdX + (dz / dd) * fwdZ;
+      if (dd < 11 && facing > 0.82) g.lookTimer += dt; else g.lookTimer = Math.max(0, g.lookTimer - dt * 1.6);
+      if (g.lookTimer > 0.8) {
+        g.lookTimer = 0;
+        const others = TUBE_POSITIONS.map((_, i) => i).filter((i) => i !== g.tubeIdx);
+        g.tubeIdx = others[Math.floor(Math.random() * others.length)];
+        g.x = TUBE_POSITIONS[g.tubeIdx][0]; g.z = TUBE_POSITIONS[g.tubeIdx][1];
+        audio.childGiggle(0.09); audio.whisper(1.2, 0.14);
+        st.mental = Math.max(10, st.mental - 4); state.fear = Math.max(state.fear, 0.45);
+        dialogue(['…형, 나 여기 있어.', '저쪽 유리관에 있어…', '바라보지 마…', '왜 자꾸 다른 곳을 봐?'][Math.floor(Math.random() * 4)], '유리관 속 학생', 2200);
+      }
+      if (d < 1.5) {
+        audio.stinger(); audio.childGiggle(0.12); st.mental = Math.max(8, st.mental - 8); state.fear = Math.max(state.fear, 0.6);
+        const others = TUBE_POSITIONS.map((_, i) => i).filter((i) => i !== g.tubeIdx);
+        g.tubeIdx = others[Math.floor(Math.random() * others.length)]; g.x = TUBE_POSITIONS[g.tubeIdx][0]; g.z = TUBE_POSITIONS[g.tubeIdx][1];
+        toast('유리관 속 형체가 사라졌다… 다른 관에서 무언가 움직인다.', 2800);
+      }
+      continue;
     }
 
-    // --- catch
-    if (g.mode === 'chase' && !p.hidden && d < 0.95 && state.mode === 'play') {
-      catchPlayer(g);
-      return;
+    // ================= LIBRARIAN (patrol + hearing)
+    if (id === 'librarian') {
+      if (!st.doors.d_library) { gh.root.visible = false; continue; }
+      const pat = PATROLS.librarian;
+      const activeRange = 24;
+      if (d > activeRange && g.mode === 'patrol') { gh.root.visible = false; continue; }
+      gh.root.visible = true;
+      const sees = () => {
+        if (p.hidden || zone !== 'library' || d > pat.sight * 1.15) return false;
+        const ty = Math.atan2(p.x - g.x, p.z - g.z);
+        let diff = Math.abs(((ty - g.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
+        return diff < 1.2 || d < 2.8;
+      };
+      // hearing while sprinting
+      if ((g.mode === 'patrol' || g.mode === 'search') && !p.hidden && zone === 'library' && p.sprinting && d < pat.hear) {
+        g.mode = 'search'; g.lastNoise = { x: p.x, z: p.z }; g.lostTimer = 0;
+      }
+      if (g.mode === 'patrol') {
+        if (sees()) { startChase(g, '사서가 나를 발견했다! 달려라 — 아니, 책장 사이에 숨어라!'); }
+        else {
+          const wp = pat.points[g.wp]; const dx = wp[0] - g.x, dz = wp[1] - g.z, dd = Math.hypot(dx, dz);
+          if (dd < 0.3) g.wp = (g.wp + 1) % pat.points.length;
+          else moveGhostToward(g, wp[0], wp[1], pat.speed * dt);
+        }
+      } else if (g.mode === 'search') {
+        if (sees()) startChase(g, '사서가 나를 발견했다!');
+        else if (g.lastNoise) {
+          const dd = Math.hypot(g.lastNoise.x - g.x, g.lastNoise.z - g.z);
+          g.lostTimer += dt;
+          if (dd < 0.5 || g.lostTimer > 4.5) { g.mode = 'patrol'; g.lostTimer = 0; audio.groan(0.07, 1.4); }
+          else moveGhostToward(g, g.lastNoise.x, g.lastNoise.z, 2.75 * dt);
+        } else { g.mode = 'patrol'; }
+      } else if (g.mode === 'chase') {
+        g.chaseTime += dt;
+        if (p.hidden) g.lostTimer += dt * 1.5;
+        else if (d > 14) g.lostTimer += dt;
+        else g.lostTimer = Math.max(0, g.lostTimer - dt * 0.65);
+        if (g.lostTimer > 3.0 || g.chaseTime > 22) { g.mode = 'search'; g.lostTimer = 0; g.lastNoise = { x: p.x, z: p.z }; $('danger-vignette').classList.remove('hot'); audio.groan(0.1, 1.6); }
+        else if (!p.hidden) {
+          if (d > 0.95) {
+            const step = pat.chaseSpeed * dt;
+            const ox = g.x, oz = g.z;
+            moveGhostToward(g, p.x, p.z, step);
+            if (Math.hypot(g.x - ox, g.z - oz) < step * 0.2) g.stuck += dt; else g.stuck = Math.max(0, g.stuck - dt);
+            if (g.stuck > 1.8) { g.mode = 'search'; g.stuck = 0; g.lostTimer = 0; $('danger-vignette').classList.remove('hot'); }
+          }
+          st.mental = Math.max(5, st.mental - 2.6 * dt);
+        }
+        if (g.mode === 'chase' && !p.hidden && d < 0.95 && state.mode === 'play') { catchPlayer('librarian'); return; }
+      }
+      // visual
+      gh.root.position.set(g.x, 0, g.z); gh.root.rotation.y = g.yaw;
+      const chasing = g.mode === 'chase';
+      gh.setJaw(chasing ? 0.5 + Math.sin(t * 9) * 0.2 : 0.14);
+      gh.headPivot.rotation.z = (chasing ? 0.14 : 0.14) + Math.sin(t * (chasing ? 16 : 3)) * (chasing ? 0.06 : 0.02);
+      gh.update(dt, t, { lookAtYaw: chasing ? 0 : Math.max(-0.8, Math.min(0.8, Math.atan2(p.x - g.x, p.z - g.z) - g.yaw)), phase: g.wp });
+      g.stepT -= dt; if (g.stepT <= 0) { g.stepT = chasing ? 0.3 : 0.62; if (d < 12) audio.ghostStep(chasing ? 0.24 : 0.12); }
+      g.whisperT -= dt; if (g.whisperT <= 0) { g.whisperT = 3 + Math.random() * 3; if (d < 9) audio.whisper(1.0, 0.1 + (9 - Math.min(d, 9)) / 9 * 0.14); }
+      continue;
     }
 
-    // student vanishes after chasing 8s
-    if (id === 'student' && g.mode === 'chase' && g.chaseTime > 8.0) {
-      g.mode = 'hidden'; ghost.root.visible = false; $('danger-vignette').classList.remove('hot');
-      audio.whisper(1.6, 0.18);
+    // ================= PIANIST (sound hunter)
+    if (id === 'pianist') {
+      if (!st.doors.d_music) { gh.root.visible = false; continue; }
+      if (g.mode === 'idle') {
+        gh.root.visible = true; gh.root.position.set(GHOST_DEFS.pianist.spawn[0], 0, GHOST_DEFS.pianist.spawn[1]); gh.root.rotation.y = Math.PI; g.x = GHOST_DEFS.pianist.spawn[0]; g.z = GHOST_DEFS.pianist.spawn[1]; g.yaw = Math.PI;
+        gh.setJaw(0.16); gh.headPivot.rotation.z = 0.18 + Math.sin(t * 1.6) * 0.05;
+        gh.update(dt, t, { lookAtYaw: 0, phase: t * 0.4 });
+        g.noteT -= dt;
+        if (g.noteT <= 0) { g.noteT = 1.7 + Math.random() * 1.2; if (d < 16) audio.pianoNote([0, 3, 5, 7, 10, 12][Math.floor(Math.random() * 6)] - 12, d < 9 ? 0.14 : 0.06, 1.4); }
+        if (zone === 'music' && !p.hidden) {
+          const hear = p.sprinting ? 8.6 : (p.moving > 0.25 ? 3.8 : 0);
+          if (hear && d < hear) { g.mode = 'chase'; g.lostTimer = 0; g.chaseTime = 0; audio.pianoNote(24, 0.26, 0.5); audio.stinger(); $('danger-vignette').classList.add('hot'); toast('발소리를 들었다! 피아노 치는 아이의 고개가 돌아간다!', 3000); }
+        }
+      } else if (g.mode === 'search') {
+        g.lostTimer += dt;
+        if (g.lastNoise) {
+          const dd = Math.hypot(g.lastNoise.x - g.x, g.lastNoise.z - g.z);
+          if (dd < 0.5 || g.lostTimer > 3.2) { g.mode = 'return'; }
+          else moveGhostToward(g, g.lastNoise.x, g.lastNoise.z, 2.4 * dt);
+        } else g.mode = 'return';
+      } else if (g.mode === 'return') {
+        const dx = GHOST_DEFS.pianist.spawn[0] - g.x, dz = GHOST_DEFS.pianist.spawn[1] - g.z, dd = Math.hypot(dx, dz);
+        if (dd < 0.35) { g.mode = 'idle'; g.noteT = 0.6; }
+        else moveGhostToward(g, GHOST_DEFS.pianist.spawn[0], GHOST_DEFS.pianist.spawn[1], 2.2 * dt);
+      } else if (g.mode === 'chase') {
+        g.chaseTime += dt;
+        if (p.hidden || zone !== 'music') g.lostTimer += dt; else if (d > 13) g.lostTimer += dt; else g.lostTimer = Math.max(0, g.lostTimer - dt * 0.4);
+        // sound hunter: freezes if the player stands perfectly still nearby
+        if (!p.sprinting && p.moving < 0.08 && d > 2.0 && zone === 'music') g.ignoreT += dt; else g.ignoreT = Math.max(0, g.ignoreT - dt * 2);
+        if (g.lostTimer > 2.8) { g.mode = 'return'; $('danger-vignette').classList.remove('hot'); }
+        else if (g.ignoreT > 1.1) { g.mode = 'search'; g.lostTimer = 0; g.lastNoise = { x: p.x, z: p.z }; $('danger-vignette').classList.remove('hot'); audio.whisper(1.2, 0.14); }
+        else if (!p.hidden) {
+          if (d > 0.95) {
+            const step = 3.3 * dt; const ox = g.x, oz = g.z;
+            moveGhostToward(g, p.x, p.z, step);
+            if (Math.hypot(g.x - ox, g.z - oz) < step * 0.2) g.stuck += dt; else g.stuck = Math.max(0, g.stuck - dt);
+            if (g.stuck > 1.8) { g.mode = 'search'; g.stuck = 0; g.lostTimer = 0; $('danger-vignette').classList.remove('hot'); }
+          }
+          st.mental = Math.max(5, st.mental - 2.6 * dt);
+        }
+        if (g.mode === 'chase' && !p.hidden && d < 0.95 && state.mode === 'play') { catchPlayer('pianist'); return; }
+      }
+      gh.root.visible = true; gh.root.position.set(g.x, 0, g.z); gh.root.rotation.y = g.yaw;
+      const chasing = g.mode === 'chase';
+      gh.setJaw(chasing ? 0.5 + Math.sin(t * 10) * 0.2 : 0.16);
+      gh.headPivot.rotation.z = 0.18 + (chasing ? 0.1 : 0) + Math.sin(t * (chasing ? 15 : 2)) * 0.05;
+      gh.update(dt, t, { lookAtYaw: 0, phase: g.wp });
+      g.stepT -= dt; if (g.stepT <= 0) { g.stepT = chasing ? 0.3 : 0.7; if (chasing && d < 12) audio.ghostStep(0.22); }
+      if (chasing && Math.random() < dt * 0.9) audio.pianoNote([3, 6, 9, 13][Math.floor(Math.random() * 4)], 0.16, 0.9);
+      continue;
+    }
+
+    // ================= ANNOUNCER (voice — psychological harassment)
+    if (id === 'announcer') {
+      const near = zone === 'broadcast' || (zone === 'stair3' && Math.abs(p.x - 167) < 9);
+      gh.root.visible = near; gh.root.position.set(GHOST_DEFS.announcer.spawn[0], 0, GHOST_DEFS.announcer.spawn[1]); gh.root.rotation.y = 0;
+      gh.setJaw(0.1 + Math.sin(t * 4) * 0.04); gh.update(dt, t, { phase: t * 0.8 });
+      school.setOnAir(near ? 1.6 + Math.sin(t * 6) * 0.5 : 0.9);
+      if (zone === 'broadcast' || zone === 'stair3') {
+        state.local.annTimer -= dt;
+        if (state.local.annTimer <= 0) {
+          state.local.annTimer = 15 + Math.random() * 6;
+          const lines = ['아직 찾지 못한 학생이 있습니다…', '찾으러 오지 마세요…', '이서준 학생, 아직 교실에 있습니다…', '그 아이를 데려가면 안 됩니다…', '엄마 아빠는 널 기다리지 않아…'];
+          audio.broadcastChime(); audio.speakerStatic(1.8, 0.1);
+          dialogue(lines[Math.floor(Math.random() * lines.length)], '안내 방송', 4600);
+          st.mental = Math.max(8, st.mental - 2.5); state.fear = Math.max(state.fear, 0.5);
+        }
+      }
+      continue;
     }
   }
 }
-
-function catchPlayer(g) {
-  $('danger-vignette').classList.remove('hot');
-  state.scare = { ghostId: g.id, t: 0, dur: 1.45, thenChase: false };
-  setMode('jumpscare');
-  audio.jumpscare();
-  $('scare-flash').classList.remove('go'); void $('scare-flash').offsetWidth; $('scare-flash').classList.add('go');
-  $('scare-text').textContent = g.id === 'student' ? '“같이 놀자… 오빠…”' : (g.id === 'longhair' ? '“나… 보여?”' : (g.id === 'necksnap' ? '“목… 아파…”' : '“여기 있었어.”'));
+function moveGhostToward(g, tx, tz, step) {
+  const dx = tx - g.x, dz = tz - g.z, dd = Math.hypot(dx, dz) || 1;
+  const res = moveWithCollision(state.game, g.x, g.z, (dx / dd) * step, (dz / dd) * step, 0.27, 0.07);
+  g.x = res.x; g.z = res.z;
+  const ty = Math.atan2(dx, dz); let dy = ((ty - g.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI; g.yaw += dy * Math.min(1, 0.2 + step * 4);
 }
-function triggerScriptedScare(id, thenChase, dur = 1.1) {
-  state.scare = { ghostId: id, t: 0, dur, thenChase };
+function startChase(g, msg) {
+  g.mode = 'chase'; g.lostTimer = 0; g.chaseTime = 0; g.stuck = 0;
+  audio.stinger(); audio.whisper(1.1, 0.2); audio.childGiggle(0.1);
+  $('danger-vignette').classList.add('hot');
+  if (msg) toast(msg, 3000);
+  state.fear = Math.max(state.fear, 0.85);
+}
+function giveUpGhost(g) {
+  g.mode = 'hidden'; g.g.root.visible = false; g.lostTimer = 0; g.chaseTime = 0;
+  $('danger-vignette').classList.remove('hot');
+  if (g.id === 'mirror') state.local.mirrorStage = 3;
+  audio.whisper(1.6, 0.14);
+}
+
+function catchPlayer(ghostId) {
+  $('danger-vignette').classList.remove('hot');
+  state.scare = { ghostId, t: 0, dur: 1.5 };
   setMode('jumpscare');
-  audio.jumpscare();
+  audio.jumpscare(); audio.groan(0.24, 1.4);
   $('scare-flash').classList.remove('go'); void $('scare-flash').offsetWidth; $('scare-flash').classList.add('go');
-  $('scare-text').textContent = id === 'student' ? '“같이 놀자… 오빠…”' : (id === 'necksnap' ? '“목… 아파…”' : '“…오빠.”');
+  const lines = { mirror: '“같이 놀자… 형…”', librarian: '“정숙하세요.”', pianist: '“형… 들려.”' };
+  $('scare-text').textContent = lines[ghostId] || '“형…”';
 }
 function endScare() {
-  const sc = state.scare;
-  state.scare = null;
-  $('scare-text').textContent = '';
-  if (!sc) { setMode('play'); return; }
-  const g = state.ghosts[sc.ghostId];
-  if (sc.thenChase) {
-    // ghost begins chasing from its current spot
-    g.mode = 'chase'; g.lostTimer = 0; g.chaseTime = 0;
-    setMode('play');
-    $('danger-vignette').classList.add('hot');
-    lastTime = performance.now();
-    return;
-  }
-  // caught → respawn at checkpoint through the server
+  state.scare = null; $('scare-text').textContent = '';
   respawnAtCheckpoint();
 }
 async function respawnAtCheckpoint() {
@@ -539,233 +1365,22 @@ async function respawnAtCheckpoint() {
   const r = await sendAction({ type: 'respawn' });
   if (r.ok && r.data && r.data.state) {
     state.game = normalizeState(r.data.state);
-    state.player.x = state.game.position.x;
-    state.player.z = state.game.position.z;
-    state.player.yaw = state.game.position.yaw;
+    state.player.x = state.game.position.x; state.player.z = state.game.position.z; state.player.yaw = state.game.position.yaw;
     state.player.pitch = 0; state.player.stamina = 100; state.player.hidden = null;
-    $('hidden-overlay').classList.remove('on');
+    $('hidden-overlay').classList.remove('on'); document.body.classList.remove('hiding');
   }
   resetAllGhosts();
-  // re-activate roaming ghosts based on progress
-  const st = state.game;
-  if (st.clues.includes('diary1')) activateGhost('longhair', 'patrol');
-  if (st.clues.includes('flashlight')) activateGhost('necksnap', 'patrol');
-  if (st.clues.includes('diary3')) activateGhost('shadow', 'patrol');
-  state.fear = 0.2;
-  setMode('play');
+  state.local.mirrorStage = 2; state.local.p1Selected = null;
+  state.fear = 0.25;
+  fadeTo(0, 600); setMode('play'); updateHud(); lastTime = performance.now();
+  toast('정신을 잃었다… 마지막 체크포인트에서 눈을 떴다.', 3200);
   updateHud();
-  setTimeout(() => fadeTo(0, 700), 220);
-  toast('정신을 잃었다… 마지막 체크포인트에서 눈을 떴다.', 3000);
-  lastTime = performance.now();
-}
-
-// ============================================================ interactions
-function getInteractTarget() {
-  const p = state.player, st = state.game;
-  if (p.hidden) return { kind: 'unhide', label: '숨기에서 나오기', enabled: true };
-  const chased = state.fear > 0.3 || Object.values(state.ghosts).some((g) => g.mode === 'chase');
-  // hiding spots take priority while being chased
-  if (chased) {
-    for (const h of HIDE_SPOTS) {
-      if (Math.hypot(p.x - h.pos[0], p.z - h.pos[1]) <= 1.7) return { kind: 'hide', id: h.id, spot: h, label: h.label, enabled: true };
-    }
-  }
-  // items
-  let best = null, bestD = 1e9;
-  for (const item of ITEMS) {
-    if (st.clues.includes(item.id) || st.keys.includes(item.id)) continue;
-    if (zoneAt(p.x, p.z) !== item.zone) continue;
-    const d = Math.hypot(p.x - item.pos[0], p.z - item.pos[1]);
-    if (d <= INTERACT_RADIUS.pickup && d < bestD) {
-      bestD = d;
-      const chk = canPickup(st, item.id);
-      best = { kind: 'pickup', id: item.id, item, label: `조사하기 — ${item.name}`, enabled: chk.ok, hint: chk.ok ? '' : chk.message };
-    }
-  }
-  if (best) return best;
-  // doors
-  bestD = 1e9;
-  for (const door of DOORS) {
-    if (st.doors[door.id]) continue;
-    const d = Math.hypot(p.x - door.center[0], p.z - door.center[1]);
-    if (d <= INTERACT_RADIUS.door && d < bestD) {
-      bestD = d;
-      const chk = canOpenDoor(st, door.id);
-      best = { kind: 'door', id: door.id, door, label: `${door.name} 문 열기`, enabled: chk.ok, hint: chk.ok ? '' : chk.message };
-    }
-  }
-  if (best) return best;
-  // hide spots (calm approach also allowed when fear is high)
-  if (chased) {
-    for (const h of HIDE_SPOTS) {
-      const d = Math.hypot(p.x - h.pos[0], p.z - h.pos[1]);
-      if (d <= 1.7) return { kind: 'hide', id: h.id, spot: h, label: h.label, enabled: true };
-    }
-  }
-  // final point
-  if (st.doors.d_basement && allClues(st) && !st.flags.siblingMet) {
-    const d = Math.hypot(p.x - FINAL_POINT.x, p.z - FINAL_POINT.z);
-    if (d <= INTERACT_RADIUS.sibling) return { kind: 'sibling', label: '동생에게 다가가기', enabled: true };
-  }
-  return null;
-}
-
-function updatePrompt() {
-  const el = $('prompt');
-  if (state.mode !== 'play') { el.classList.remove('show'); return; }
-  const t = getInteractTarget();
-  if (!t) { el.classList.remove('show'); return; }
-  $('prompt-text').textContent = t.label;
-  $('prompt-sub').textContent = t.enabled ? '' : (t.hint || '');
-  el.classList.toggle('disabled', !t.enabled);
-  el.classList.add('show');
-}
-
-async function doInteract() {
-  if (state.mode !== 'play') return;
-  const t = getInteractTarget();
-  if (!t) return;
-  const p = state.player;
-  if (t.kind === 'pickup') {
-    if (!t.enabled) { toast(t.hint || '아직 조사할 수 없다.'); return; }
-    const r = await sendAction({ type: 'pickup', id: t.id });
-    if (!r.ok) { toast(r.message); if (r.code === 'NEED_CLUE' || r.code === 'TOO_FAR') audio.lockRattle(); return; }
-    state.game = normalizeState(r.data.state);
-    school.takeClue(t.id);
-    audio.pickup();
-    const item = ITEM_MAP[t.id];
-    toast(item.kind === 'clue' ? `[단서] ${item.name} — ${item.desc}` : `[열쇠] ${item.name} — ${item.desc}`, 5200);
-    updateHud();
-    onPickupTrigger(t.id);
-    return;
-  }
-  if (t.kind === 'door') {
-    if (!t.enabled) { toast(t.hint || '문이 잠겨 있다.'); audio.lockRattle(); return; }
-    const r = await sendAction({ type: 'openDoor', id: t.id });
-    if (!r.ok) { toast(r.message); audio.lockRattle(); return; }
-    state.game = normalizeState(r.data.state);
-    school.setDoorOpen(t.id, false);
-    audio.doorCreak();
-    toast(`${t.door.name} 문이 열렸다.`, 2600);
-    updateHud();
-    return;
-  }
-  if (t.kind === 'hide') {
-    p.hidden = t.spot;
-    $('hidden-overlay').classList.add('on');
-    $('hidden-overlay').querySelector('.hint').textContent = `${t.spot.label.replace('숨기', '숨었다')} — 나오려면 상호작용`;
-    audio.doorCreak();
-    for (const id in state.ghosts) { const g = state.ghosts[id]; if (g.mode === 'chase') { g.lostTimer += 1.0; } }
-    return;
-  }
-  if (t.kind === 'unhide') {
-    p.hidden = null;
-    $('hidden-overlay').classList.remove('on');
-    audio.noiseBurst({ dur: 0.2, type: 'bandpass', freq: 300, vol: 0.12 });
-    return;
-  }
-  if (t.kind === 'sibling') {
-    const r = await sendAction({ type: 'sibling' });
-    if (!r.ok) { toast(r.message); return; }
-    state.game = normalizeState(r.data.state);
-    updateHud();
-    startFinalSequence();
-    return;
-  }
-}
-
-function onPickupTrigger(id) {
-  const st = state.game;
-  if (id === 'diary1' && !st.flags.siblingMet) {
-    activateGhost('longhair', 'patrol');
-    audio.whisper(1.8, 0.2);
-    toast('복도 저편에서 젖은 머리카락을 끄는 소리가 들린다…', 3400);
-  } else if (id === 'doll') {
-    const g = state.ghosts.student;
-    g.x = -16.0; g.z = -7.4; g.wp = 0;
-    g.g.root.position.set(g.x, 0, g.z); g.g.root.rotation.y = Math.PI; g.yaw = Math.PI;
-    activateGhost('student', 'scare');
-    triggerScriptedScare('student', true, FAST ? 0.9 : 1.2);
-  } else if (id === 'flashlight') {
-    const g = state.ghosts.necksnap;
-    g.g.root.visible = true; g.mode = 'scare';
-    activateGhost('necksnap', 'scare');
-    g.x = 4.6; g.z = -7.4; g.g.root.position.set(g.x, 0, g.z);
-    g.yaw = Math.atan2(state.player.x - g.x, state.player.z - g.z);
-    g.g.root.rotation.y = g.yaw;
-    audio.crack();
-    triggerScriptedScare('necksnap', true, FAST ? 0.9 : 1.2);
-    toast('동생의 손전등이 더 밝게 빛난다!', 2800);
-    state.flashlight = true;
-  } else if (id === 'diary3') {
-    activateGhost('shadow', 'patrol');
-    audio.stinger(); audio.whisper(1.8, 0.22);
-    toast('교무실 밖 복도에 길고 검은 그림자가 스쳐 지나갔다…', 3600);
-  } else if (id === 'key_basement') {
-    toast('지하실 열쇠를 얻었다. 복도 동쪽 끝의 철문으로 가자.', 3800);
-  }
-}
-
-// ============================================================ final sequence
-function startFinalSequence() {
-  const sib = state.ghosts.sibling;
-  state.final = { t: 0, dur: FAST ? 4.5 : 10.5, line: -1, started: false, exited: false };
-  state.player.hidden = null;
-  $('hidden-overlay').classList.remove('on');
-  setMode('final');
-  audio.stopAmbient();
-  audio.startAmbient();
-  audio.jumpscare();
-  $('scare-flash').classList.remove('go'); void $('scare-flash').offsetWidth; $('scare-flash').classList.add('go');
-  sib.mode = 'final'; sib.g.root.visible = true;
-  sib.g.setJaw(0.85);
-  fadeTo(0, 0);
-  document.body.classList.remove('playing');
-}
-function updateFinalSequence(dt, t) {
-  const f = state.final;
-  if (!f) return;
-  f.t += dt;
-  const p = Math.min(1, f.t / f.dur);
-  const sib = state.ghosts.sibling;
-  sib.g.root.position.set(SIBLING_SPAWN.x, 0, SIBLING_SPAWN.z + Math.min(0.45, p * 0.7));
-  sib.root; // noop
-  sib.g.root.rotation.y = 0;
-  sib.g.setJaw(0.85 - Math.sin(p * 8) * 0.15);
-  sib.g.update(dt, t, { phase: t * 2 });
-  // camera pushes toward the child's face, staying just outside the cage bars
-  const cx = 26.5, cz = SIBLING_SPAWN.z + 2.0 - p * 0.55;
-  camera.position.set(cx, 1.18 - p * 0.16, cz);
-  camera.lookAt(SIBLING_SPAWN.x, 0.88, SIBLING_SPAWN.z + 0.15);
-  $('cutscene').classList.toggle('hidden', false);
-  $('cutscene').classList.add('final-lines');
-  const n = FINAL_LINES.length;
-  const idx = Math.min(n - 1, Math.floor(p * n));
-  if (idx !== f.line) { f.line = idx; setSubtitle(FINAL_LINES[idx].text, FINAL_LINES[idx].who); audio.childWhisper(); }
-  // white-out at the end
-  if (p > 0.86) fadeTo(Math.min(1, (p - 0.86) / 0.12), 100);
-  if (p >= 1 && !f.exited) {
-    f.exited = true;
-    $('cutscene').classList.remove('final-lines');
-    setSubtitle('', null);
-    startEndingCutscene();
-    fadeTo(0, 0);
-    setTimeout(() => fadeTo(0, 200), 50);
-  }
 }
 
 // ============================================================ player update
 function updatePlayer(dt) {
-  const p = state.player;
-  const st = state.game;
-  if (p.hidden) {
-    // no movement while hidden; camera sits inside the locker
-    camera.position.set(p.x, 1.45, p.z);
-    camera.rotation.set(0, p.yaw, 0);
-    state.flashlight = false;
-    return;
-  }
-  // input direction
+  const p = state.player, st = state.game;
+  if (p.hidden) { camera.position.set(p.x, 1.42, p.z); camera.rotation.set(0, p.yaw, 0); p.moving = 0; p.sprinting = false; return; }
   let ix = 0, iz = 0;
   if (input.keys.has('KeyW') || input.keys.has('ArrowUp')) iz -= 1;
   if (input.keys.has('KeyS') || input.keys.has('ArrowDown')) iz += 1;
@@ -775,67 +1390,77 @@ function updatePlayer(dt) {
   const mag = Math.hypot(ix, iz);
   if (mag > 1) { ix /= mag; iz /= mag; }
   const moving = mag > 0.08;
-
-  // sprint & stamina
   const wantSprint = (input.keys.has('ShiftLeft') || input.keys.has('ShiftRight') || input.sprintHeld) && moving;
   let sprinting = false;
-  if (wantSprint && p.stamina > 4) {
-    sprinting = true; p.stamina = Math.max(0, p.stamina - dt * 15);
-  } else {
-    p.stamina = Math.min(100, p.stamina + dt * (moving ? 6 : 12));
-  }
+  if (wantSprint && p.stamina > 4) { sprinting = true; p.stamina = Math.max(0, p.stamina - dt * 18); }
+  else p.stamina = Math.min(100, p.stamina + dt * (moving ? 7 : 14));
   $('stamina-fill').style.width = `${p.stamina}%`;
   const speed = sprinting ? SPEEDS.sprint : SPEEDS.walk;
-
+  p.sprinting = sprinting; p.moving = moving ? (sprinting ? 1 : 0.5) : 0;
   if (moving) {
-    // rotate input by yaw: forward (iz=-1) maps to (-sin yaw, -cos yaw)
     const sin = Math.sin(p.yaw), cos = Math.cos(p.yaw);
-    const wx = ix * cos + iz * sin;
-    const wz = -ix * sin + iz * cos;
+    const wx = ix * cos + iz * sin, wz = -ix * sin + iz * cos;
     const len = Math.hypot(wx, wz) || 1;
     const res = moveWithCollision(st, p.x, p.z, (wx / len) * speed * dt * Math.min(1, mag), (wz / len) * speed * dt * Math.min(1, mag));
     p.x = res.x; p.z = res.z;
     p.stepDist += Math.hypot(wx, wz) * speed * dt * Math.min(1, mag);
-    const stepLen = sprinting ? 0.78 : 0.68;
+    const stepLen = sprinting ? 0.76 : 0.7;
     if (p.stepDist > stepLen) { p.stepDist = 0; audio.footstep(sprinting); }
-    p.bob += dt * (sprinting ? 12.5 : 8.5);
-    p.bobAmt = Math.min(1, (p.bobAmt || 0) + dt * 6);
-  } else {
-    p.bobAmt = Math.max(0, (p.bobAmt || 0) - dt * 6);
-  }
+    p.bob += dt * (sprinting ? 12.5 : 8.5); p.bobAmt = Math.min(1, (p.bobAmt || 0) + dt * 6);
+  } else p.bobAmt = Math.max(0, (p.bobAmt || 0) - dt * 6);
   const bobY = Math.sin(p.bob) * 0.035 * (p.bobAmt || 0);
-
-  // look (mouse pointer-lock + touch drag on right zone)
   camera.position.set(p.x, 1.62 + bobY, p.z);
   camera.rotation.set(p.pitch + Math.cos(p.bob * 2) * 0.006 * (p.bobAmt || 0), p.yaw, 0);
 }
 
 function updateFlashlight(dt, t) {
-  const f = scene.userData.flashlight;
-  const sl = scene.userData.scareLight;
-  const hasToy = state.game.clues.includes('flashlight');
-  const closeUp = state.mode === 'jumpscare' || state.mode === 'final';
-  const on = state.flashlight && !state.player.hidden;
-  const base = hasToy ? 40 : 30;
-  const flick = 0.9 + Math.sin(t * 41) * 0.05 + (Math.random() < 0.02 ? -0.5 : 0);
-  // avoid blowing out the white ghost skin when a chasing ghost gets close to the lens
+  const f = scene.userData.flashlight, sl = scene.userData.scareLight;
+  const hasRecorder = state.game.clues.includes('recorder');
+  const closeUp = state.mode === 'jumpscare' || state.mode === 'finale';
+  const on = state.flashlight && !state.player.hidden && state.mode === 'play';
+  const base = hasRecorder ? 125 : 95;
+  const flick = 0.9 + Math.sin(t * 41) * 0.05 + (Math.random() < 0.02 ? -0.5 : 0) - state.fear * 0.18;
   let nearFactor = 1;
   if (state.mode === 'play') {
     let md = 99;
     for (const id in state.ghosts) { const g = state.ghosts[id]; if (g.mode === 'chase') md = Math.min(md, Math.hypot(g.x - state.player.x, g.z - state.player.z)); }
     if (md < 3.2) nearFactor = Math.max(0.07, Math.pow(md / 3.2, 1.7));
   }
-  const spotI = state.mode === 'jumpscare' ? 2.0 : (state.mode === 'final' ? 3.0 : (on ? base * flick * nearFactor : 0));
-  f.spot.intensity = spotI;
-  f.spot.distance = closeUp ? 10 : (hasToy ? 24 : 20);
-  f.spot.color.setHex(closeUp ? 0xcfe2ea : (hasToy ? 0x8fdcff : 0x7cc8ff));
-  f.fill.intensity = state.mode === 'jumpscare' ? 0.22 : (state.mode === 'final' ? 0.35 : (on ? 1.0 : 0.15));
-  sl.intensity = state.mode === 'jumpscare' ? 1.1 : (state.mode === 'final' ? 2.2 : 0);
+  const spotI = state.mode === 'jumpscare' ? 2.0 : (state.mode === 'finale' ? 0.4 : (on ? base * flick * nearFactor : 0));
+  f.spot.intensity = Math.max(0, spotI);
+  f.spot.distance = closeUp ? 10 : (hasRecorder ? 32 : 27);
+  f.spot.color.setHex(closeUp ? 0xcfe2ea : (hasRecorder ? 0x9fe2ff : 0x86ccff));
+  f.fill.intensity = state.mode === 'jumpscare' ? 0.5 : (state.mode === 'finale' ? 0.4 : (on ? 4.5 : 0.4));
+  sl.intensity = state.mode === 'jumpscare' ? 4.5 : 0;
   sl.visible = sl.intensity > 0;
-  if (state.mode !== 'title') scene.userData.titleLight.intensity = 0;
   scene.userData.titleLight.visible = state.mode === 'title';
+  if (state.mode !== 'title') scene.userData.titleLight.intensity = 0;
   school.beamMesh.visible = on && !closeUp;
-  if (school.beamMesh.visible) school.beamMesh.material.opacity = 0.05 + 0.03 * flick + (hasToy ? 0.02 : 0);
+  if (school.beamMesh.visible) school.beamMesh.material.opacity = 0.05 + 0.03 * flick + (hasRecorder ? 0.02 : 0);
+}
+
+// ============================================================ cutscene cues
+function runCues(cues, p) {
+  if (!cues) return;
+  for (let i = 0; i < cues.length; i++) {
+    if (i > state.lastCueIdx && p >= cues[i].p) {
+      state.lastCueIdx = i;
+      const name = cues[i].name;
+      if (name === 'giggle') { audio.childGiggle(0.12); audio.whisper(1.4, 0.12); }
+      else if (name === 'slam') { audio.doorSlam(0.7); }
+      else if (name === 'whisper') { audio.childWhisper(); }
+      else if (name === 'dark') { audio.stopAmbient(); audio.groan(0.16, 2.0); }
+      else if (name === 'lightback') { audio.startAmbient(); audio.lightsOut(); }
+      else if (name === 'twist') { audio.groan(0.24, 2.2); audio.childGiggle(0.14); }
+      else if (name === 'rush') { audio.stinger(); audio.multiFootsteps(5, 0.18, 0.3); }
+      else if (name === 'jumpscare') { audio.jumpscare(); $('cut-flash').style.transition = 'none'; $('cut-flash').style.opacity = '0.8'; setTimeout(() => { $('cut-flash').style.transition = 'opacity 0.8s'; $('cut-flash').style.opacity = '0'; }, 90); }
+      else if (name === 'flashback') { audio.paperFlip(); audio.tone({ type: 'sine', f0: 520, f1: 440, dur: 1.2, vol: 0.06, toDelay: true }); }
+      else if (name === 'sadwhisper') { audio.childWhisper(); audio.groan(0.08, 2.4); }
+      else if (name === 'fade') { audio.doorSlam(0.16); }
+      else if (name === 'morning') { audio.stopAmbient(); audio.pianoNote(12, 0.12, 2.4); audio.pianoNote(16, 0.1, 2.4, 0.3); }
+      else if (name === 'endreveal') { audio.childWhisper(); audio.musicBox(0.12); }
+    }
+  }
 }
 
 // ============================================================ main loop
@@ -843,21 +1468,17 @@ function frame(now) {
   rafId = requestAnimationFrame(frame);
   const rawDt = Math.max(0.001, (now - lastTime) / 1000);
   lastTime = now;
-  // frame-rate independent simulation: on slow devices a frame may take >200ms; collision uses sub-steps so large dt stays safe
   const dt = Math.min(0.25, rawDt);
   const t = now / 1000;
 
   if (state.mode === 'title') {
     titleCamT += dt;
-    // slow dreamy drift in the dark lobby, looking toward the corridor arch and the locker hall beyond
     const a = Math.sin(titleCamT * 0.11) * 0.5;
     camera.position.set(1.55 + Math.sin(a) * 0.5, 1.56 + Math.sin(titleCamT * 0.27) * 0.04, 6.55);
     camera.rotation.set(-0.075, 0.30 + a * 0.36, 0);
     state.flashlight = true;
-    scene.userData.titleLight.intensity = 2.4 + Math.sin(titleCamT * 3) * 0.15;
-    updateFlashlight(dt, t);
-    school.update(dt, t, camera.position);
-    school.updateDoors(dt);
+    scene.userData.titleLight.intensity = 120 + Math.sin(titleCamT * 3) * 10;
+    updateFlashlight(dt, t); school.update(dt, t, camera.position); school.updateDoors(dt);
     renderer.render(scene, camera);
     return;
   }
@@ -869,14 +1490,13 @@ function frame(now) {
       const p = Math.min(1, c.t / c.dur);
       const sc = c.type === 'opening' ? opening : ending;
       sc.update(p, dt, c.t);
-      renderer.render(sc.scene, sc.camera);
-      // subtitles
+      runCues(sc.cues, p);
+      state._fc = (state._fc || 0) + 1;
+      if (!FAST || state._fc % 10 === 0 || c.t >= c.dur) renderer.render(sc.scene, sc.camera);
       const active = sc.subtitles.find((s) => p >= s.t0 && p < s.t1);
-      setSubtitle(active ? active.text : '', null);
-      // chapter card at the very end of opening
+      setSubtitle(active ? active.text : '', active ? active.who : null);
       const chap = $('cut-chapter');
-      if (c.type === 'opening' && p > 0.88) { chap.textContent = '1장 — 어둠의 학교'; chap.classList.add('show'); } else chap.classList.remove('show');
-      // subtitle fade in for ending
+      if (c.type === 'opening' && p > 0.89) { chap.textContent = active ? active.text : 'CH.1 아무도 없는 학교'; chap.classList.add('show'); } else if (c.type === 'ending' && p > 0.985) { chap.textContent = 'THE END'; chap.classList.add('show'); } else chap.classList.remove('show');
       if (p >= 1) {
         if (c.type === 'opening') { state.cutscene = null; afterOpening(); }
         else { state.cutscene = null; finishEnding(); }
@@ -890,32 +1510,23 @@ function frame(now) {
     if (sc) {
       sc.t += Math.min(0.3, rawDt);
       const g = state.ghosts[sc.ghostId];
-      // force the ghost to face the camera & show its face in close-up
-      const dx = state.player.x - g.x, dz = state.player.z - g.z;
-      const d = Math.hypot(dx, dz) || 1;
-      g.g.root.rotation.y = Math.atan2(dx, dz);
-      g.g.root.position.set(g.x, 0, g.z);
-      g.g.setJaw(0.85 + Math.sin(sc.t * 30) * 0.1);
-      g.g.headPivot.rotation.z = Math.sin(sc.t * 24) * 0.08;
-      g.g.update(dt, t, {});
-      const hy = g.g.height - (g.id === 'sibling' ? 0.14 : 0.11);
-      const fx = g.x + (dx / d) * 0.52, fz = g.z + (dz / d) * 0.52;
-      camera.position.set(fx, hy + (sc.ghostId === 'sibling' ? -0.2 : 0.02), fz);
+      const dx = state.player.x - g.x, dz = state.player.z - g.z, d = Math.hypot(dx, dz) || 1;
+      g.g.root.rotation.y = Math.atan2(dx, dz); g.g.root.position.set(g.x, 0, g.z);
+      g.g.setJaw(0.85 + Math.sin(sc.t * 30) * 0.1); g.g.headPivot.rotation.z = 0.14 + Math.sin(sc.t * 24) * 0.08;
+      g.g.update(dt, t, { phase: sc.t * 2 });
+      const hy = g.g.height - 0.12;
+      camera.position.set(g.x + (dx / d) * 0.52, hy + 0.02, g.z + (dz / d) * 0.52);
       camera.lookAt(g.x, hy, g.z);
       state.flashlight = true;
-      updateFlashlight(dt, t);
-      school.update(dt, t, camera.position);
+      updateFlashlight(dt, t); school.update(dt, t, camera.position);
       renderer.render(scene, camera);
       if (sc.t >= sc.dur) endScare();
-    } else { endScare(); }
+    } else endScare();
     return;
   }
 
-  if (state.mode === 'final') {
-    updateFinalSequence(dt, t);
-    updateFlashlight(dt, t);
-    school.update(dt, t, camera.position);
-    renderer.render(scene, camera);
+  if (state.mode === 'finale') {
+    updateFinale(dt, t);
     return;
   }
 
@@ -923,135 +1534,137 @@ function frame(now) {
     state.game.playSeconds += Math.min(0.5, rawDt);
     updatePlayer(dt);
     updateFlashlight(dt, t);
-    updateGhostAI(dt, t);
-    if (state.mode !== 'play') return; // projection may have switched in catchPlayer
+    updateGhosts(dt, t);
+    if (state.mode !== 'play') return;
     school.update(dt, t, camera.position);
     school.updateDoors(dt);
 
-    // fear from ghost proximity / chase / darkness
+    // dialogue timer
+    if (state.dialogueT > 0) { state.dialogueT -= dt; if (state.dialogueT <= 0) $('dialogue').classList.add('hidden'); }
+
+    // zone detection
+    const zNow = zoneAt(state.player.x, state.player.z);
+    if (zNow) { state.game.zone = zNow; onEnterZone(zNow); }
+
+    // 3F stairs eeriness: each time the player turns back, another shadow appears
+    if (zNow === 'stair3' && !state.player.hidden) {
+      const dyaw = Math.abs(((state.player.yaw - state.local.stairYawStart + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
+      if (dyaw > 1.4 && state.local.stairStage < 5) {
+        state.local.stairStage++;
+        state.local.stairYawStart = state.player.yaw;
+        school.setStairShadows(state.local.stairStage);
+        audio.multiFootsteps(2 + state.local.stairStage, 0.26, 0.2 + state.local.stairStage * 0.03);
+        audio.whisper(1.2, 0.1 + state.local.stairStage * 0.03);
+        state.fear = Math.max(state.fear, 0.35 + state.local.stairStage * 0.08);
+        if (state.local.stairStage === 3) dialogue('뒤를 돌아보니 아무도 없다. 그런데 계단 아래 그림자가… 하나 더 늘었다.', '형', 3400);
+        if (state.local.stairStage === 5) { audio.childGiggle(0.1); }
+      }
+      state.local.stairYawStart += ((state.player.yaw - state.local.stairYawStart + Math.PI * 3) % (Math.PI * 2) - Math.PI) * Math.min(1, dt * 0.5);
+    }
+
+    // fear & mental
     let near = 0, chasing = false;
     for (const id in state.ghosts) {
-      const g = state.ghosts[id];
-      if (g.mode === 'hidden' || id === 'sibling') continue;
-      const d = ghostDistance(g);
+      const g = state.ghosts[id]; if (g.mode === 'hidden' || g.mode === 'idle' || id === 'teacher') continue;
+      const d = ghostDist(g);
       if (g.mode === 'chase') { chasing = true; near = Math.max(near, 1); }
-      else if (d < 8) near = Math.max(near, (8 - d) / 8);
+      else if (g.mode === 'search') near = Math.max(near, 0.6);
+      else if (d < 9) near = Math.max(near, (9 - d) / 9 * 0.7);
     }
-    const targetFear = Math.max(chasing ? 0.95 : 0, near * 0.7, state.game.zone === 'basement' ? 0.35 : 0.12);
-    state.fear += (targetFear - state.fear) * Math.min(1, dt * 1.4);
-    $('danger-vignette').style.opacity = String(0.15 + state.fear * 0.75);
+    const darkBonus = ['basement', 'stair3'].includes(zNow) ? 0.3 : 0.1;
+    const targetFear = Math.max(chasing ? 1 : 0, near, darkBonus);
+    state.fear += (targetFear - state.fear) * Math.min(1, dt * 1.5);
+    $('danger-vignette').style.opacity = String(0.12 + state.fear * 0.75);
+    $('fear-distort').classList.toggle('on', state.fear > 0.62);
+    if (chasing) state.game.mental = Math.max(5, state.game.mental - 1.4 * dt);
+    else if (state.fear > 0.5) state.game.mental = Math.max(10, state.game.mental - 0.25 * dt);
     audio.update(dt, state.fear, true);
 
-    // periodic server sync (position / time / mental)
+    // HUD sync (light)
+    $('mental-fill').style.width = `${Math.max(0, state.game.mental)}%`;
+    $('mental-fill').classList.toggle('low', state.game.mental < 35);
+
+    // periodic server sync
     state.syncTimer -= dt;
     if (state.syncTimer <= 0) {
       state.syncTimer = 4.5;
-      sendAction({ type: 'sync' }).then((r) => { if (r.ok && r.data && r.data.state) { state.game.seq = r.data.state.seq; } });
+      sendAction({ type: 'sync' }).then((r) => { if (r.ok && r.data && r.data.state) { state.game.seq = r.data.state.seq; state.game.mental = r.data.state.mental; } });
     }
-    updatePrompt();
-    renderer.render(scene, camera);
+    refreshMarkers();
+    state._fc = (state._fc || 0) + 1;
+    if (!FAST || state._forceRender) { renderer.render(scene, camera); state._forceRender = false; }
+    state.frameNo = (state.frameNo || 0) + 1;
   }
 }
 
 // ============================================================ QA / debug views
-function headYOf(g) { return g.headY; }
 function setupDebugView() {
   if (!DEBUG_VIEW) return false;
-  $('screen-title').classList.add('hidden');
-  $('hud').classList.add('hidden');
+  window.__horror = { debugView: DEBUG_VIEW };
+  window.__getSchool = () => school;
+  window.__dbg = () => ({ mode: state.mode, flashlight: state.flashlight, hidden: state.player.hidden, spot: scene.userData.flashlight.spot.intensity, fill: scene.userData.flashlight.fill.intensity, dist: scene.userData.flashlight.spot.distance, cam: camera.position.toArray(), rot: [camera.rotation.x, camera.rotation.y, camera.rotation.z], target: scene.userData.flashlight.target.position.toArray(), children: camera.children.length });
+  document.querySelectorAll('.screen, .overlay, #hud').forEach((e) => e.classList.add('hidden'));
   $('loading').classList.add('hidden');
-  const type = params.get('type');
-  const zone = params.get('zone');
+  const type = params.get('type'), zone = params.get('zone');
   if (DEBUG_VIEW === 'ghost') {
-    // studio closeup of a ghost face
-    const g = createGhost(type || 'longhair');
-    const s = new THREE.Scene();
-    s.background = new THREE.Color(0x03060a);
-    s.fog = new THREE.FogExp2(0x04080e, 0.08);
+    const g = createGhost(type || 'mirror');
+    const s = new THREE.Scene(); s.background = new THREE.Color(0x03060a); s.fog = new THREE.FogExp2(0x04080e, 0.06);
     const cam = new THREE.PerspectiveCamera(36, window.innerWidth / window.innerHeight, 0.02, 20);
-    s.add(g.root);
-    g.root.visible = true;
-    g.root.position.set(0, 0, 0);
-    g.root.rotation.y = 0;
-    g.setJaw(type === 'student' ? 0.62 : type === 'sibling' ? 0.24 : type === 'necksnap' ? 0.16 : 0.05);
-    // cold-white key + blue rim (classic horror portrait lighting so the pale skin reads correctly)
-    const key = new THREE.SpotLight(0xefeae2, 28, 12, 0.62, 0.7, 1.4); key.position.set(-0.75, headYOf(g) + 0.28, 1.9); key.target.position.set(0, headYOf(g), 0); s.add(key); s.add(key.target);
-    const rim = new THREE.SpotLight(0x3f9cff, 46, 12, 0.8, 0.6, 1.4); rim.position.set(1.0, headYOf(g) + 0.5, -1.1); rim.target.position.set(0, headYOf(g), 0); s.add(rim); s.add(rim.target);
-    const rim2 = new THREE.PointLight(0x2f6fb8, 2.0, 6, 2); rim2.position.set(-1.0, headYOf(g) - 0.3, 0.8); s.add(rim2);
-    const weapon = params.get('jaw') ? Number(params.get('jaw')) : null;
-    if (weapon != null) g.setJaw(weapon);
-    const headY = g.headY;
-    const dist = type === 'shadow' ? 1.05 : (type === 'sibling' ? 0.5 : 0.66);
-    const yOff = type === 'shadow' ? -0.06 : 0.0;
-    g.root.rotation.y = type === 'shadow' ? 0.12 : 0.16;
+    s.add(g.root); g.root.visible = true; g.root.position.set(0, 0, 0); g.root.rotation.y = 0; window.__g = g;
+    g.setJaw(type === 'librarian' || type === 'tube' || type === 'mirror' ? 0.55 : type === 'child' ? 0.08 : 0.12);
+    const key = new THREE.SpotLight(0xe8e4d8, 30, 12, 0.66, 0.7, 1.4); key.position.set(-0.8, g.headY + 0.3, 1.9); key.target.position.set(0, g.headY, 0); s.add(key); s.add(key.target);
+    const rim = new THREE.SpotLight(0x3f9cff, 44, 12, 0.8, 0.6, 1.4); rim.position.set(1.0, g.headY + 0.5, -1.1); rim.target.position.set(0, g.headY, 0); s.add(rim); s.add(rim.target);
+    const rim2 = new THREE.PointLight(0x2f6fb8, 1.8, 6, 2); rim2.position.set(-1.0, g.headY - 0.4, 0.8); s.add(rim2);
+    const dist = type === 'child' || type === 'mirror' || type === 'underbed' ? 0.52 : 0.7;
+    g.root.rotation.y = 0.16;
     let t0 = performance.now();
     const loop = (now) => {
-      const dt = Math.min(0.05, (now - t0) / 1000); t0 = now;
-      const t = now / 1000;
-      cam.position.set(Math.sin(t * 0.2) * 0.07, headY + yOff + Math.sin(t * 0.35) * 0.02, dist * 1.42);
-      cam.lookAt(0, headY + yOff, 0.02);
-      g.update(dt, t, { phase: 0 });
+      const d = Math.min(0.05, (now - t0) / 1000); t0 = now; const t = now / 1000;
+      cam.position.set(Math.sin(t * 0.2) * 0.07, g.headY + Math.sin(t * 0.35) * 0.02, dist * 1.42);
+      cam.lookAt(0, g.headY, 0.02);
+      g.update(d, t, { phase: 0 });
       renderer.render(s, cam);
       requestAnimationFrame(loop);
     };
-    // hide all dom overlays
-    document.querySelectorAll('.screen, .overlay').forEach((e) => e.classList.add('hidden'));
-    $('view-label').textContent = `${GHOST_INFO[type || 'longhair'].name} — ${GHOST_INFO[type || 'longhair'].desc}`;
+    $('view-label').textContent = `${GHOST_INFO[type || 'mirror'].name} — ${GHOST_INFO[type || 'mirror'].desc}`;
     $('view-label').classList.remove('hidden');
     requestAnimationFrame(loop);
     return true;
   }
   if (DEBUG_VIEW === 'room') {
-    // fixed camera view of a zone
     const views = {
-      lobby: { pos: [1.6, 1.65, 6.9], look: [-2.2, 1.1, 4.6] },
-      corridor: { pos: [7.5, 1.65, 0.6], look: [-3, 1.25, -1.2] },
-      corridor2: { pos: [-4.5, 1.65, 0.9], look: [-10.5, 1.4, -1.4] },
-      classroom: { pos: [-16.0, 1.65, -2.8], look: [-16.2, 1.15, -9.4] },
-      artroom: { pos: [-7.0, 1.65, -3.0], look: [-8.0, 1.25, -8.4] },
-      science: { pos: [2.0, 1.65, -2.8], look: [3.2, 1.1, -8.6] },
-      office: { pos: [11.0, 1.65, -2.8], look: [11.0, 1.05, -8.8] },
-      bathroom: { pos: [8.0, 1.65, 3.0], look: [5.6, 1.15, 6.2] },
-      basement: { pos: [26.5, 1.65, 1.4], look: [31.0, 1.2, -5.2] },
-      basement2: { pos: [27.6, 1.65, -0.4], look: [26.4, 1.2, -6.4] }
+      lobby: { pos: [1.6, 1.65, 6.9], look: [-1.6, 1.2, 3.4] }, corridor: { pos: [5.5, 1.65, 0.5], look: [-6.0, 1.3, -1.2] },
+      classroom: { pos: [-16.0, 1.65, -3.4], look: [-16.15, 1.15, -10.2] }, office: { pos: [-7.0, 1.65, -3.0], look: [-7.0, 1.15, -9.2] },
+      infirmary: { pos: [2.0, 1.65, -3.0], look: [3.4, 1.05, -8.4] }, bathroom: { pos: [10.0, 1.65, 2.9], look: [7.5, 1.3, 5.2] },
+      corridor2: { pos: [66.0, 1.65, 0.6], look: [85.0, 1.3, -1.0] }, science: { pos: [72.0, 1.65, -3.0], look: [70.5, 1.15, -8.8] },
+      library: { pos: [87.5, 1.65, -3.0], look: [86.0, 1.05, -8.6] }, stair3: { pos: [152.0, 1.65, 0.2], look: [144.0, 1.2, -0.6] },
+      music: { pos: [153.5, 1.65, -3.0], look: [156.5, 1.0, -8.0] }, broadcast: { pos: [167.0, 1.65, -3.0], look: [168.2, 1.1, -9.0] },
+      basement: { pos: [232.0, 1.65, 1.6], look: [236.0, 1.3, 6.8] }, basement2: { pos: [241.2, 1.65, -0.6], look: [248.5, 1.1, -4.2] }, basement3: { pos: [233.0, 1.65, 4.0], look: [238.5, 1.5, 6.85] }
     };
     const v = views[zone || 'classroom'] || views.classroom;
-    camera.position.set(...v.pos);
-    camera.lookAt(...v.look);
+    camera.position.set(...v.pos); camera.lookAt(...v.look);
     state.flashlight = true;
-    // force some lights on for screenshot clarity
-    const st = normalizeState(createInitialState());
-    if (zone === 'basement' || zone === 'basement2') st.doors.d_basement = true;
-    const gs = state.ghosts;
-    for (const id in gs) { gs[id].mode = 'hidden'; gs[id].g.root.visible = false; }
-    if (zone && zone.startsWith('basement')) { gs.sibling.g.root.visible = true; }
-    if (params.get('ghost')) {
-      const gid = params.get('ghost'); const g = gs[gid];
-      if (gid !== 'sibling') { g.mode = 'idle'; g.g.root.visible = true; g.x = Number(params.get('gx') || g.x); g.z = Number(params.get('gz') || g.z); g.g.root.position.set(g.x, 0, g.z); g.yaw = Number(params.get('gyaw') || g.yaw); g.g.root.rotation.y = g.yaw; g.g.setJaw(gid === 'student' ? 0.6 : 0.3); }
-    }
+    for (const id in state.ghosts) setGhostHidden(state.ghosts[id]);
+    if (params.get('ghost')) { const gid = params.get('ghost'); const g = state.ghosts[gid]; if (g) { g.g.root.visible = true; g.mode = 'idle'; g.g.setJaw(0.55); } }
     let t0 = performance.now();
     const loop = (now) => {
-      const dt = Math.min(0.05, (now - t0) / 1000); t0 = now; const t = now / 1000;
-      updateFlashlight(dt, t);
-      // keep lights steady for QA
-      for (const f of school.fixtures) { f.light.intensity = f.baseI * 0.85; f.tubeMat.emissiveIntensity = 2.0; }
-      school.update(dt, t, camera.position);
+      const d = Math.min(0.05, (now - t0) / 1000); t0 = now; const t = now / 1000;
+      state.mode = 'play'; state.flashlight = true; updateFlashlight(d, t);
+      renderer.toneMappingExposure = 1.5;
+      school.update(d, t, camera.position);
       renderer.render(scene, camera);
       requestAnimationFrame(loop);
     };
-    document.querySelectorAll('.screen, .overlay').forEach((e) => e.classList.add('hidden'));
-    $('view-label').textContent = `구역: ${zone || 'classroom'}`;
-    $('view-label').classList.remove('hidden');
+    $('view-label').textContent = `구역: ${zone || 'classroom'}`; $('view-label').classList.remove('hidden');
     requestAnimationFrame(loop);
     return true;
   }
   if (DEBUG_VIEW === 'cutscene') {
-    const which = params.get('which') || 'opening';
-    const p = Number(params.get('p') || 0.3);
+    const which = params.get('which') || 'opening'; const p = Number(params.get('p') || 0.3);
     const sc = which === 'ending' ? ending : opening;
-    sc.update(p, 0.016, 1.5);
-    renderer.render(sc.scene, sc.camera);
-    document.querySelectorAll('.screen, .overlay').forEach((e) => e.classList.add('hidden'));
+    sc.update(p, 0.016, 1.5); renderer.render(sc.scene, sc.camera);
+    window.__cut = sc;
+    window.__cutTick = (np) => { sc.update(np === undefined ? p : np, 0.016, performance.now() / 1000); renderer.render(sc.scene, sc.camera); return { frame: renderer.info.render.frame, calls: renderer.info.render.calls }; };
     return true;
   }
   return false;
@@ -1060,51 +1673,68 @@ function setupDebugView() {
 // ============================================================ bindings
 function bindUI() {
   $('btn-start').addEventListener('click', () => { audio.resume(); startNewGame(false); });
-  $('btn-resume').addEventListener('click', () => { audio.resume(); resumeSession().then((d) => { if (d) resumeGame(); }); });
+  $('btn-resume').addEventListener('click', () => { audio.resume(); resumeGame(); });
   $('btn-title-mute').addEventListener('click', () => { audio.resume(); toggleMuteUi(); });
   $('btn-mute').addEventListener('click', toggleMuteUi);
+  $('btn-archive').addEventListener('click', openArchive);
+  $('archive-close').addEventListener('click', closeArchive);
+  $('modal-archive').addEventListener('click', (e) => { if (e.target === $('modal-archive')) closeArchive(); });
+  $('keypad-close').addEventListener('click', closeKeypad);
+  $('modal-keypad').addEventListener('click', (e) => { if (e.target === $('modal-keypad')) closeKeypad(); });
+  $('btn-unhide').addEventListener('click', (e) => { e.stopPropagation(); exitHide(); });
+  $('hidden-overlay').addEventListener('click', () => { if (state.player.hidden) exitHide(); });
   $('btn-flash').addEventListener('click', () => { if (state.mode === 'play') { state.flashlight = !state.flashlight; audio.tone({ type: 'square', f0: 1200, f1: 900, dur: 0.05, vol: 0.06 }); updateFlashButton(); } });
-  $('btn-interact').addEventListener('click', () => doInteract());
   $('btn-sprint').addEventListener('pointerdown', (e) => { e.preventDefault(); input.sprintHeld = true; $('btn-sprint').classList.add('active'); });
   const endSprint = () => { input.sprintHeld = false; $('btn-sprint').classList.remove('active'); };
-  $('btn-sprint').addEventListener('pointerup', endSprint);
-  $('btn-sprint').addEventListener('pointercancel', endSprint);
-  $('btn-sprint').addEventListener('pointerleave', endSprint);
-  $('cut-skip').addEventListener('click', () => {
-    const c = state.cutscene;
-    if (!c) return;
-    c.t = c.dur;
-  });
+  $('btn-sprint').addEventListener('pointerup', endSprint); $('btn-sprint').addEventListener('pointercancel', endSprint); $('btn-sprint').addEventListener('pointerleave', endSprint);
+  $('cut-skip').addEventListener('click', () => { const c = state.cutscene; if (c) c.t = c.dur; });
   $('btn-again').addEventListener('click', () => { $('screen-ending').classList.add('hidden'); startNewGame(false); });
-  $('btn-ending-title').addEventListener('click', () => goTitle());
+  $('btn-ending-title').addEventListener('click', goTitle);
+
+  // first gesture resumes AudioContext (browser autoplay policy)
+  const wake = () => { audio.resume(); };
+  window.addEventListener('pointerdown', wake, { passive: true });
+  window.addEventListener('keydown', wake, { passive: true });
+
   document.addEventListener('keydown', (e) => {
     if (['Tab', 'Space'].includes(e.code) && state.mode === 'play') e.preventDefault();
+    if (e.repeat) return;
     input.keys.add(e.code);
-    if (e.code === 'KeyE') doInteract();
+    if (e.code === 'KeyE') tryFocusInteract(true);
     if (e.code === 'KeyF') { if (state.mode === 'play') { state.flashlight = !state.flashlight; updateFlashButton(); } }
     if (e.code === 'KeyM') toggleMuteUi();
+    if (e.code === 'KeyC') { if (state.archiveOpen) closeArchive(); else openArchive(); }
+    if (e.code === 'Escape') { if (state.keypad) closeKeypad(); if (state.archiveOpen) closeArchive(); }
   });
-  document.addEventListener('keyup', (e) => input.keys.delete(e.code));
+  document.addEventListener('keyup', (e) => {
+    input.keys.delete(e.code);
+    if (e.code === 'KeyE' && state.hold && !state.hold.done) cancelHold();
+  });
 
-  // mouse look with pointer lock on the canvas during play
+  // mouse look with pointer lock + desktop click/hold interaction
   const canvas = $('game-canvas');
   canvas.addEventListener('click', () => {
-    if (state.mode === 'play' && !isTouch() && document.pointerLockElement !== canvas) {
-      canvas.requestPointerLock && canvas.requestPointerLock();
-    }
+    if (state.mode === 'play' && !isTouch() && document.pointerLockElement !== canvas) canvas.requestPointerLock && canvas.requestPointerLock();
   });
   document.addEventListener('mousemove', (e) => {
-    if (document.pointerLockElement === canvas && state.mode === 'play' && !state.player.hidden) {
+    if (document.pointerLockElement === canvas && state.mode === 'play' && !state.player.hidden && !state.archiveOpen && !state.keypad) {
       state.player.yaw -= e.movementX * 0.0022;
       state.player.pitch = Math.max(-1.1, Math.min(1.1, state.player.pitch - e.movementY * 0.0022));
     }
   });
+  canvas.addEventListener('mousedown', (e) => {
+    if (state.mode !== 'play' || isTouch()) return;
+    if (document.pointerLockElement === canvas) { const f = focusedMarker(); if (f && f.cand.hold) beginHold(f.cand.key); }
+  });
+  canvas.addEventListener('mouseup', () => { if (state.hold && !state.hold.done) cancelHold(); });
 
-  // touch look: drag anywhere on the right half of the screen (not on buttons)
+  // touch / screen look zone: drag = look, short tap = direct tap interaction
   const lookZone = $('look-zone');
   lookZone.addEventListener('pointerdown', (e) => {
-    if (state.mode !== 'play') return;
+    if (state.mode !== 'play' || state.archiveOpen || state.keypad) return;
+    if (state.player.hidden) return;
     input.look.active = true; input.look.id = e.pointerId; input.look.lastX = e.clientX; input.look.lastY = e.clientY;
+    input.look.startX = e.clientX; input.look.startY = e.clientY; input.look.moved = 0; input.look.downT = performance.now();
     try { lookZone.setPointerCapture(e.pointerId); } catch (_) {}
     e.preventDefault();
   });
@@ -1113,22 +1743,35 @@ function bindUI() {
     const dx = e.clientX - input.look.lastX, dy = e.clientY - input.look.lastY;
     input.look.lastX = e.clientX; input.look.lastY = e.clientY;
     if (state.player.hidden) return;
-    state.player.yaw -= dx * 0.0052;
-    state.player.pitch = Math.max(-1.1, Math.min(1.1, state.player.pitch - dy * 0.0045));
+    input.look.moved = Math.max(input.look.moved, Math.hypot(e.clientX - input.look.startX, e.clientY - input.look.startY));
+    if (input.look.moved > 10) {
+      state.player.yaw -= dx * 0.0052;
+      state.player.pitch = Math.max(-1.1, Math.min(1.1, state.player.pitch - dy * 0.0045));
+    }
   });
-  const endLook = (e) => { if (e.pointerId === input.look.id) { input.look.active = false; input.look.id = null; } };
+  const endLook = (e) => {
+    if (e.pointerId !== input.look.id) return;
+    const wasTap = input.look.moved < 10 && (performance.now() - input.look.downT) < 420;
+    input.look.active = false; input.look.id = null;
+    if (wasTap && state.mode === 'play' && !state.player.hidden) {
+      const m = findMarkerAt(e.clientX, e.clientY, 56);
+      if (m) {
+        if (m.cand.hold) { toast('사물함·칸막이는 0.5초 동안 꾹 눌러야 들어간다.', 2200); }
+        else { void activateCandidate(m.cand); }
+      }
+    }
+  };
   lookZone.addEventListener('pointerup', endLook);
-  lookZone.addEventListener('pointercancel', endLook);
+  lookZone.addEventListener('pointercancel', (e) => { if (e.pointerId === input.look.id) { input.look.active = false; input.look.id = null; } });
 
-  // joystick (left)
+  // joystick
   const joyZone = $('joy-zone'), joyBase = $('joy-base'), joyKnob = $('joy-knob');
   const setKnob = (dx, dy) => { joyKnob.style.transform = `translate(${dx}px, ${dy}px)`; };
   joyZone.addEventListener('pointerdown', (e) => {
     if (state.mode !== 'play') return;
     input.joy.active = true; input.joy.id = e.pointerId;
     const r = joyZone.getBoundingClientRect();
-    const cx = e.clientX, cy = e.clientY;
-    joyBase.style.left = `${cx - r.left}px`; joyBase.style.top = `${cy - r.top}px`;
+    joyBase.style.left = `${e.clientX - r.left}px`; joyBase.style.top = `${e.clientY - r.top}px`;
     joyBase.classList.add('active');
     try { joyZone.setPointerCapture(e.pointerId); } catch (_) {}
     e.preventDefault();
@@ -1140,22 +1783,31 @@ function bindUI() {
     let dx = e.clientX - cx, dy = e.clientY - cy;
     const max = 46; const len = Math.hypot(dx, dy);
     if (len > max) { dx = dx / len * max; dy = dy / len * max; }
-    setKnob(dx, dy);
-    input.joy.x = dx / max; input.joy.y = dy / max;
+    setKnob(dx, dy); input.joy.x = dx / max; input.joy.y = dy / max;
   });
-  const endJoy = (e) => {
-    if (e.pointerId !== input.joy.id) return;
-    input.joy.active = false; input.joy.id = null; input.joy.x = 0; input.joy.y = 0;
-    setKnob(0, 0); joyBase.classList.remove('active');
-  };
-  joyZone.addEventListener('pointerup', endJoy);
-  joyZone.addEventListener('pointercancel', endJoy);
+  const endJoy = (e) => { if (e.pointerId !== input.joy.id) return; input.joy.active = false; input.joy.id = null; input.joy.x = 0; input.joy.y = 0; setKnob(0, 0); joyBase.classList.remove('active'); };
+  joyZone.addEventListener('pointerup', endJoy); joyZone.addEventListener('pointercancel', endJoy);
+}
+function focusedMarker() {
+  if (state.focused && state.markers.has(state.focused)) return state.markers.get(state.focused);
+  const cx = window.innerWidth / 2, cy = window.innerHeight / 2;
+  let best = null, bd = 110;
+  for (const m of state.markers.values()) { const d = Math.hypot(m.x - cx, m.y - cy); if (d < bd) { bd = d; best = m; } }
+  return best;
+}
+function tryFocusInteract(isKeyDown) {
+  if (state.mode !== 'play') return;
+  if (state.player.hidden) { exitHide(); return; }
+  const m = focusedMarker(); if (!m) return;
+  if (m.cand.hold) { if (isKeyDown) beginHold(m.cand.key); }
+  else void activateCandidate(m.cand);
 }
 function isTouch() { return 'ontouchstart' in window || navigator.maxTouchPoints > 0; }
 function toggleMuteUi() {
   const m = audio.toggleMute();
   $('btn-mute').classList.toggle('muted', m);
-  $('btn-title-mute').textContent = m ? '소리 켜기' : '소리 끄기';
+  $('btn-title-mute-label').textContent = m ? '소리 켜기' : '소리 끄기';
+  $('btn-title-mute').querySelector('.ico').innerHTML = icon(m ? 'mute' : 'sound', 20);
 }
 function updateFlashButton() { $('btn-flash').classList.toggle('active', state.flashlight); }
 
@@ -1167,39 +1819,103 @@ async function boot() {
   opening = createOpeningScene(); ending = createEndingScene();
   opening.camera.aspect = window.innerWidth / window.innerHeight; opening.camera.updateProjectionMatrix();
   ending.camera.aspect = window.innerWidth / window.innerHeight; ending.camera.updateProjectionMatrix();
-  bindUI();
-  updateFlashButton();
-  updateHud();
+  fillIcons();
+  if (opening.scene && !opening.scene.userData.titleOnly) { /* ok */ }
+  opening.camera.aspect = window.innerWidth / window.innerHeight; opening.camera.updateProjectionMatrix();
+  // give canvas a gentle title backdrop from the school lobby (reuses main scene)
+  bindUI(); updateFlashButton(); updateHud(); show($('hud'), false); show($('screen-title'), false);
   $('loading').classList.add('hidden');
 
   if (setupDebugView()) { lastTime = performance.now(); return; }
 
-  // expose hooks for automated E2E & QA
   window.__horror = {
     state, get mode() { return state.mode; },
     get scene() { return scene; }, get camera() { return camera; }, get renderer() { return renderer; },
     school, ghosts: () => state.ghosts, input,
     startNewGame, skipCutscene: () => { if (state.cutscene) state.cutscene.t = state.cutscene.dur; },
+    finishCutsceneNow() { if (state.cutscene) state.cutscene.t = state.cutscene.dur; },
     teleport(x, z, yaw) {
-      if (!isWalkable(x, z, state.game)) return { ok: false, reason: 'not walkable' };
+      const st = state.game;
+      if (!isWalkable(x, z, st)) return { ok: false, reason: 'not walkable' };
       state.player.x = x; state.player.z = z;
       if (Number.isFinite(yaw)) state.player.yaw = yaw;
-      state.game.position.x = x; state.game.position.z = z; state.game.position.yaw = state.player.yaw;
+      st.position.x = x; st.position.z = z; st.position.yaw = state.player.yaw;
+      const zn = zoneAt(x, z); if (zn) { st.zone = zn; onEnterZone(zn); }
       return { ok: true };
     },
-    lookAt(x, z) { state.player.yaw = Math.atan2(-(x - state.player.x), -(z - state.player.z)); },
-    interact: doInteract,
-    getTarget: getInteractTarget,
-    tryMove(dx, dz) { return moveWithCollision(state.game, state.player.x, state.player.z, dx, dz); },
-    setFlashlight(on) { state.flashlight = !!on; updateFlashButton(); },
-    setGhostMode(id, mode) { const g = state.ghosts[id]; if (!g) return; g.mode = mode; g.g.root.visible = mode !== 'hidden'; },
+    lookAt(x, z, y = null) {
+      const px = state.player.x, pz = state.player.z;
+      state.player.yaw = Math.atan2(-(x - px), -(z - pz));
+      if (Number.isFinite(y)) { const d = Math.hypot(x - px, z - pz) || 0.01; state.player.pitch = Math.max(-1.15, Math.min(1.15, Math.atan2(y - 1.62, d))); } else state.player.pitch = 0;
+    },
+    getTarget: () => focusedMarker()?.cand || null,
+    getMarkers: () => [...state.markers.values()].map((m) => ({ key: m.cand.key, kind: m.cand.kind, id: m.cand.id, label: m.cand.label, hint: m.cand.hint, enabled: m.cand.enabled, hold: m.cand.hold, x: m.x, y: m.y, rect: (() => { const r = m.el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }; })() })),
+    activateKey(key) { const m = state.markers.get(key); if (m) return activateCandidate(m.cand); },
+    beginHoldKey(key) { beginHold(key); }, cancelHold,
+    setGhostMode(id, mode) { const g = state.ghosts[id]; if (!g) return; if (mode === 'hidden') setGhostHidden(g); else { g.mode = mode; g.g.root.visible = true; } },
     moveGhost(id, x, z, yaw) { const g = state.ghosts[id]; if (!g) return; g.x = x; g.z = z; if (Number.isFinite(yaw)) g.yaw = yaw; g.g.root.position.set(x, 0, z); g.g.root.rotation.y = g.yaw; },
-    triggerFinal: startFinalSequence,
-    finishCutsceneNow() { if (state.cutscene) state.cutscene.t = state.cutscene.dur; if (state.final) state.final.t = state.final.dur; },
-    renderOnce() { renderer.render(scene, camera); },
-    hud: { updateHud, toast },
+    interact: tryFocusInteract,
+    setFlashlight(on) { state.flashlight = !!on; updateFlashButton(); },
+    hud: { updateHud, toast, dialogue, openArchive, closeArchive },
+    keypad: () => state.keypad,
     getPlayer: () => ({ ...state.player }),
-    getServerState: () => state.game
+    getFrameNo: () => state.frameNo || 0,
+    getServerState: () => state.game,
+    async syncNow() { const r = await sendAction({ type: 'sync' }); return { ok: r.ok, code: r.code }; },
+    // QA bot: BFS path on authoritative state → walk via collision steps, syncing to the server every ≤6m.
+    async botWalk(tx, tz, r = 1.6, lookX = null, lookZ = null, lookY = null) {
+      if (state.mode !== 'play' || state.player.hidden) return { ok: false, reason: 'mode ' + state.mode };
+      const G = 0.12;
+      const st = state.game;
+      const goal = (x, z) => Math.hypot(x - tx, z - tz) <= r;
+      const keyOf = (ix, iz) => ix + ',' + iz;
+      const sx = Math.round(state.player.x / G), sz = Math.round(state.player.z / G);
+      const q = [[sx, sz]]; const parent = new Map(); parent.set(keyOf(sx, sz), null);
+      const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]]; let head = 0, found = null;
+      while (head < q.length && head < 400000) {
+        const [ix, iz] = q[head++]; const x = ix * G, z = iz * G;
+        if (head > 1 && goal(x, z)) { found = [ix, iz]; break; }
+        for (const [dx, dz] of dirs) {
+          const nx = ix + dx, nz = iz + dz; const k = keyOf(nx, nz);
+          if (parent.has(k)) continue;
+          if (!isWalkable(nx * G, nz * G, st)) continue;
+          parent.set(k, [ix, iz]); q.push([nx, nz]);
+        }
+      }
+      if (!found) return { ok: false, reason: 'no path' };
+      const path = []; let cur = found;
+      while (cur) { path.push({ x: cur[0] * G, z: cur[1] * G }); cur = parent.get(keyOf(cur[0], cur[1])); }
+      path.reverse();
+      // hop along path, syncing to server every ~5.5m so MAX_SYNC_JUMP validation passes
+      let lastSync = { x: state.player.x, z: state.player.z };
+      const commit = async (p) => {
+        state.player.x = p.x; state.player.z = p.z;
+        const zn = zoneAt(p.x, p.z); if (zn) { st.zone = zn; }
+        const res = await sendAction({ type: 'sync' });
+        if (!res.ok) return false;
+        lastSync = p; return true;
+      };
+      for (let i = 0; i < path.length; i++) {
+        const p = path[i];
+        if (i === path.length - 1 || Math.hypot(p.x - lastSync.x, p.z - lastSync.z) >= 5.5) {
+          if (!(await commit(p))) return { ok: false, reason: 'sync rejected' };
+        }
+      }
+      const end = path[path.length - 1];
+      state.player.x = end.x; state.player.z = end.z;
+      if (Number.isFinite(lookX)) { state.player.yaw = Math.atan2(-(lookX - end.x), -(lookZ - end.z)); state.player.pitch = Number.isFinite(lookY) ? Math.max(-1.15, Math.min(1.15, Math.atan2(lookY - 1.62, Math.hypot(lookX - end.x, lookZ - end.z) || 0.01))) : 0; }
+      const zn = zoneAt(end.x, end.z); if (zn) { st.zone = zn; onEnterZone(zn); }
+      return { ok: true, x: end.x, z: end.z };
+    },
+    ghostInfo: () => Object.fromEntries(Object.entries(state.ghosts).map(([k, g]) => [k, { mode: g.mode, x: g.x, z: g.z, visible: g.g.root.visible, tubeIdx: g.tubeIdx, lookTimer: g.lookTimer }])),
+    forceSpecial: (id) => handleSpecial(id),
+    anchors: () => Object.fromEntries(Object.entries(school.anchors).map(([k, v]) => [k, [v.x, v.y, v.z]])),
+    getLocal: () => state.local,
+    renderOnce() {
+      const c = state.cutscene;
+      if (c) { const sc = c.type === 'opening' ? opening : ending; sc.update(Math.min(1, c.t / c.dur), 0.016, c.t); renderer.render(sc.scene, sc.camera); }
+      else { state._forceRender = true; renderer.render(scene, camera); }
+    }
   };
 
   setMode('title');
@@ -1212,6 +1928,5 @@ async function boot() {
 
 boot().catch((e) => {
   console.error('boot error', e);
-  const l = $('loading');
-  if (l) { l.textContent = '초기화 오류: ' + (e && e.message ? e.message : e); l.classList.remove('hidden'); }
+  const l = $('loading'); if (l) { l.textContent = '초기화 오류: ' + (e && e.message ? e.message : e); l.classList.remove('hidden'); }
 });

@@ -1,9 +1,10 @@
-// 「어둠의 학교」 — Express server (static game + authoritative save/anti-cheat API + Neon persistence).
+// 《없는 아이》 (THE MISSING CHILD) v2.0.0 — Express server (static game + authoritative save/anti-cheat API + Neon persistence).
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  GAME_META, ZONES, DOORS, ITEMS, createInitialState, normalizeState, applyAction, ITEM_MAP, GHOST_COUNT
+  GAME_META, ZONES, DOORS, ITEMS, CHAPTERS, PUZZLE_IDS, GHOST_COUNT, STAIRS,
+  createInitialState, normalizeState, applyAction
 } from './public/js/worldData.js';
 import { createStore } from './lib/db.js';
 
@@ -37,12 +38,17 @@ app.get('/api/health', async (req, res) => {
     time: new Date().toISOString(),
     uptimeSec: Math.round(process.uptime()),
     db,
+    subtitle: GAME_META.subtitle,
     content: {
       zones: ZONES.length,
+      chapters: CHAPTERS.length,
       ghosts: GHOST_COUNT,
+      puzzles: PUZZLE_IDS.length,
       clues: ITEMS.filter((i) => i.kind === 'clue').length,
       keys: ITEMS.filter((i) => i.kind === 'key').length,
-      doors: DOORS.length
+      items: ITEMS.length,
+      doors: DOORS.length,
+      stairs: STAIRS.length
     }
   });
 });

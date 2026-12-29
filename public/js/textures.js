@@ -36,6 +36,8 @@ export function fbm(x, y, seed, oct = 4) {
 export function makeCanvas(w, h = w) {
   const c = document.createElement('canvas');
   c.width = w; c.height = h;
+  // Software-backed 2D canvas: keeps large texture canvases from being dropped under GPU memory pressure.
+  try { c.getContext('2d', { willReadFrequently: true }); } catch (_) {}
   return c;
 }
 
@@ -49,6 +51,15 @@ export function canvasTexture(canvas, { srgb = true, repeat = null, anisotropy =
   }
   t.needsUpdate = true;
   return t;
+}
+
+// Clone a texture for tiling (repeat).
+export function cloneRepeat(tex, rx = 1, ry = 1) {
+  const c = tex.clone();
+  c.wrapS = c.wrapT = THREE.RepeatWrapping;
+  c.repeat.set(rx, ry);
+  c.needsUpdate = true;
+  return c;
 }
 
 function lerp(a, b, t) { return a + (b - a) * t; }
@@ -163,389 +174,488 @@ export const FACE = {
   irX: 0.0165, irY: 0.0215 // iris size in UV units (for geometry / eye texture)
 };
 
+// Reference-driven horror skin profiles (7 reference photos).
+//  - 'cloudy' eyes: huge bulging white eyes, tiny dark pupils, dark bruised rings, red rims (refs 1,4)
+//  - 'black' eyes: pitch-black eyes with tiny white glint + heavy dark circles (refs 2,5)
+//  - 'deep' eyes: sunken black sockets with a small white dot pupil + gaping teeth (ref 3)
+//  - 'porcelain' child/doll skin: cracked grey-white, half-lidded cloudy eyes, muddy mouth stains (ref 7)
 const SKIN_VARIANTS = {
-  longhair: { base: [[0, [92, 98, 104]], [0.35, [152, 157, 158]], [0.62, [204, 206, 202]], [0.85, [230, 230, 224]], [1, [246, 244, 238]]], seed: 11, wound: 'bloodTearRight', lips: [96, 44, 52], socket: 'deep' },
-  student: { base: [[0, [100, 104, 108]], [0.35, [160, 164, 164]], [0.62, [210, 212, 206]], [0.85, [234, 234, 226]], [1, [248, 246, 238]]], seed: 23, wound: 'smileBlood', lips: [104, 46, 54], socket: 'hollow' },
-  necksnap: { base: [[0, [84, 90, 100]], [0.35, [142, 148, 156]], [0.62, [196, 200, 200]], [0.85, [226, 228, 224]], [1, [244, 244, 238]]], seed: 37, wound: 'neckBruise', lips: [82, 42, 56], socket: 'deep' },
-  shadow: { base: [[0, [16, 18, 24]], [0.5, [36, 42, 54]], [0.85, [60, 70, 88]], [1, [90, 102, 120]]], seed: 51, wound: 'none', lips: [16, 16, 22], socket: 'hollow' },
-  sibling: { base: [[0, [104, 118, 130]], [0.35, [166, 178, 186]], [0.62, [214, 222, 224]], [0.85, [236, 240, 238]], [1, [250, 250, 246]]], seed: 67, wound: 'blackTears', lips: [92, 54, 68], socket: 'hollow' }
+  teacher: { base: [[0, [66, 74, 76]], [0.35, [122, 130, 128]], [0.62, [172, 176, 170]], [0.85, [208, 210, 202]], [1, [230, 230, 222]]], seed: 359, lips: [56, 30, 36], eye: 'black', socket: 'blackRings', mouth: 'sewnSlight', soot: 0.5, cracks: 0.15, veins: 0.8, dirt: 0.5 },
+  librarian: { base: [[0, [78, 92, 92]], [0.35, [134, 146, 142]], [0.62, [186, 192, 184]], [0.85, [214, 216, 206]], [1, [232, 232, 222]]], seed: 311, lips: [64, 26, 32], eye: 'cloudy', socket: 'redRim', mouth: 'wide', soot: 0.5, cracks: 0.25, veins: 0.8, dirt: 0.4 },
+  mirror: { base: [[0, [64, 68, 76]], [0.35, [122, 126, 130]], [0.62, [178, 180, 176]], [0.85, [210, 210, 202]], [1, [230, 228, 218]]], seed: 317, lips: [58, 30, 40], eye: 'black', socket: 'blackRings', mouth: 'sewn', soot: 0.45, cracks: 0.3, veins: 0.9, dirt: 0.35 },
+  tube: { base: [[0, [56, 70, 66]], [0.35, [106, 124, 116]], [0.62, [156, 170, 160]], [0.85, [190, 198, 186]], [1, [210, 214, 202]]], seed: 323, lips: [52, 24, 34], eye: 'deep', socket: 'blackRings', mouth: 'wide', soot: 0.7, cracks: 0.35, veins: 1.0, dirt: 0.5 },
+  underbed: { base: [[0, [88, 92, 90]], [0.35, [148, 150, 142]], [0.62, [198, 196, 184]], [0.85, [226, 222, 208]], [1, [242, 238, 224]]], seed: 331, lips: [66, 42, 48], eye: 'half', socket: 'hollow', mouth: 'smear', soot: 0.35, cracks: 0.8, veins: 0.25, dirt: 0.75 },
+  pianist: { base: [[0, [84, 88, 86]], [0.35, [142, 146, 140]], [0.62, [192, 192, 182]], [0.85, [222, 220, 208]], [1, [240, 238, 226]]], seed: 337, lips: [62, 38, 46], eye: 'half', socket: 'hollow', mouth: 'smear', soot: 0.35, cracks: 0.8, veins: 0.25, dirt: 0.7 },
+  child: { base: [[0, [86, 90, 88]], [0.35, [146, 148, 140]], [0.62, [196, 194, 182]], [0.85, [224, 220, 206]], [1, [242, 238, 224]]], seed: 347, lips: [62, 40, 48], eye: 'half', socket: 'hollow', mouth: 'smear', soot: 0.3, cracks: 0.85, veins: 0.25, dirt: 0.8 },
+  announcer: { base: [[0, [24, 28, 34]], [0.5, [52, 60, 68]], [0.85, [86, 96, 104]], [1, [120, 128, 132]]], seed: 349, lips: [24, 20, 26], eye: 'black', socket: 'blackRings', mouth: 'sewnSlight', soot: 0.8, cracks: 0.2, veins: 0.4, dirt: 0.4 },
+  // legacy variants kept for old QA views
+  longhair: { base: [[0, [92, 98, 104]], [0.35, [152, 157, 158]], [0.62, [204, 206, 202]], [0.85, [230, 230, 224]], [1, [246, 244, 238]]], seed: 11, lips: [96, 44, 52], eye: 'cloudy', socket: 'deep', mouth: 'wide', soot: 0.4, cracks: 0.15, veins: 0.8, dirt: 0.4 },
+  student: { base: [[0, [100, 104, 108]], [0.35, [160, 164, 164]], [0.62, [210, 212, 206]], [0.85, [234, 234, 226]], [1, [248, 246, 238]]], seed: 23, lips: [104, 46, 54], eye: 'cloudy', socket: 'redRim', mouth: 'wide', soot: 0.35, cracks: 0.1, veins: 0.7, dirt: 0.35 },
+  necksnap: { base: [[0, [84, 90, 100]], [0.35, [142, 148, 156]], [0.62, [196, 200, 200]], [0.85, [226, 228, 224]], [1, [244, 244, 238]]], seed: 37, lips: [82, 42, 56], eye: 'deep', socket: 'blackRings', mouth: 'wide', soot: 0.5, cracks: 0.2, veins: 0.7, dirt: 0.4 },
+  shadow: { base: [[0, [16, 18, 24]], [0.5, [36, 42, 54]], [0.85, [60, 70, 88]], [1, [90, 102, 120]]], seed: 51, lips: [16, 16, 22], eye: 'glint', socket: 'blackRings', mouth: 'sewnSlight', soot: 0.6, cracks: 0.1, veins: 0.3, dirt: 0.2 },
+  sibling: { base: [[0, [86, 90, 88]], [0.35, [146, 148, 140]], [0.62, [196, 194, 182]], [0.85, [224, 220, 206]], [1, [242, 238, 224]]], seed: 347, lips: [62, 40, 48], eye: 'half', socket: 'hollow', mouth: 'smear', soot: 0.3, cracks: 0.85, veins: 0.25, dirt: 0.8 }
 };
 
 function makeSkinMaps(variant) {
   const v = SKIN_VARIANTS[variant] || SKIN_VARIANTS.longhair;
   const S = 1024;
   const cMap = makeCanvas(S), cBump = makeCanvas(S), cRough = makeCanvas(S);
-  const ctx = paintNoise(cMap, v.base, { seed: v.seed, scale: 5, oct: 5, warp: 0.25 });
-  const rng = makeRng(v.seed * 7919);
+  const ctx = paintNoise(cMap, v.base, { seed: v.seed, scale: 4.5, oct: 5, warp: 0.3 });
+  const rng = makeRng(v.seed * 7919 + 13);
+  const ex1 = (0.5 - FACE.eyeDX) * S, ex2 = (0.5 + FACE.eyeDX) * S, ey = FACE.eyeY * S;
+  const my = FACE.mouthY * S;
 
-  // --- mottled bruising / livor patches on cheeks, forehead, temples
-  for (let i = 0; i < 26; i++) {
-    const x = rng() * S, y = rng() * S, r = 16 + rng() * 56;
+  // ---------- mottled livor / bruise / soot patches
+  for (let i = 0; i < 34; i++) {
+    const x = rng() * S, y = rng() * S, r = 20 + rng() * 90;
     const g = ctx.createRadialGradient(x, y, 0, x, y, r);
-    const col = rng() < 0.5 ? '70,54,86' : '46,74,86';
-    g.addColorStop(0, `rgba(${col},${0.10 + rng() * 0.14})`);
-    g.addColorStop(1, `rgba(${col},0)`);
+    const cols = ['70,54,86', '46,74,86', '40,44,36', '66,40,40'];
+    g.addColorStop(0, `rgba(${cols[Math.floor(rng() * 4)]},${0.08 + rng() * 0.16})`); g.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = g; ctx.fillRect(x - r, y - r, r * 2, r * 2);
   }
+  // soot / dirt smears (forehead, cheeks, chin)
+  for (let i = 0; i < Math.floor(16 * (v.soot || 0.4)); i++) {
+    const x = rng() * S, y = (0.28 + rng() * 0.5) * S;
+    ctx.save(); ctx.translate(x, y); ctx.rotate((rng() - 0.5) * 1.4);
+    const g = ctx.createLinearGradient(-70, 0, 70, 0); g.addColorStop(0, 'rgba(14,14,12,0)'); g.addColorStop(0.5, `rgba(14,14,12,${0.10 + rng() * 0.16})`); g.addColorStop(1, 'rgba(14,14,12,0)');
+    ctx.fillStyle = g; ctx.fillRect(-70, -6 - rng() * 14, 140, 12 + rng() * 28); ctx.restore();
+  }
 
-  const ex1 = (0.5 - FACE.eyeDX) * S, ex2 = (0.5 + FACE.eyeDX) * S, ey = FACE.eyeY * S;
+  // ---------- porcelain / doll cracks (ref 7) — fine dark fracture network on the child variants
+  if (v.cracks > 0.3) {
+    const nCrack = Math.floor(7 + v.cracks * 12);
+    for (let i = 0; i < nCrack; i++) {
+      const x = rng() * S, y = (0.2 + rng() * 0.62) * S;
+      crack(ctx, x, y, 30 + rng() * 110, rng() * Math.PI * 2, `rgba(24,22,20,${0.35 + rng() * 0.3})`, 1.1 + rng() * 1.1, rng, 0.85);
+    }
+    // muddy-brown dirt around the mouth, chin and cheek blotches (ref 7)
+    const dirt = v.dirt || 0.5;
+    for (let i = 0; i < Math.floor(10 + dirt * 16); i++) {
+      const x = 0.5 * S + (rng() - 0.5) * 150, y = my - 10 + (rng() - 0.5) * 110;
+      const r = 10 + rng() * 34;
+      const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+      g.addColorStop(0, `rgba(${92 + rng() * 30 | 0},${54 + rng() * 20 | 0},${30 + rng() * 14 | 0},${0.16 + rng() * 0.22 * dirt})`); g.addColorStop(1, 'rgba(92,54,30,0)');
+      ctx.fillStyle = g; ctx.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+    for (const s of [-1, 1]) {
+      const cx2 = (0.5 + s * 0.085) * S, cy2 = 0.60 * S;
+      const g = ctx.createRadialGradient(cx2, cy2, 2, cx2, cy2, 64);
+      g.addColorStop(0, `rgba(120,70,48,${0.22 * dirt})`); g.addColorStop(1, 'rgba(120,70,48,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(cx2, cy2, 54, 44, s * 0.2, 0, Math.PI * 2); ctx.fill();
+    }
+  }
 
-  // --- sunken eye sockets: dark bruised circles, purple-brown + dark red rim
+  // ---------- eye sockets: bruised raccoon rings / red-rimmed hollows / deep black holes
   for (const ex of [ex1, ex2]) {
-    let g = ctx.createRadialGradient(ex, ey, 6, ex, ey, 84);
-    g.addColorStop(0, 'rgba(16,10,18,0.92)');
-    g.addColorStop(0.35, 'rgba(42,26,40,0.78)');
-    g.addColorStop(0.62, 'rgba(72,44,62,0.42)');
-    g.addColorStop(1, 'rgba(72,44,62,0)');
-    ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(ex, ey + 6, 82, 66, 0, 0, Math.PI * 2); ctx.fill();
-    // dark circles under eyes
-    g = ctx.createRadialGradient(ex, ey + 42, 2, ex, ey + 42, 50);
-    g.addColorStop(0, 'rgba(38,24,40,0.55)'); g.addColorStop(1, 'rgba(38,24,40,0)');
-    ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(ex, ey + 40, 48, 30, 0, 0, Math.PI * 2); ctx.fill();
-    // heavy eyelids drawn as creases
-    ctx.strokeStyle = 'rgba(24,14,22,0.8)'; ctx.lineWidth = 3;
-    ctx.beginPath(); ctx.ellipse(ex, ey, 40, 26, 0, Math.PI * 1.05, Math.PI * 1.95); ctx.stroke();
-    ctx.beginPath(); ctx.ellipse(ex, ey + 2, 38, 24, 0, Math.PI * 0.12, Math.PI * 0.88); ctx.stroke();
-    // bloodshot capillaries leaking into eye socket corner
-    for (let k = 0; k < 3; k++) vein(ctx, ex + (k - 1) * 12, ey + 20, Math.PI / 2 + (k - 1) * 0.4, 26 + rng() * 18, 'rgba(110,26,30,0.55)', 1.4, rng, 1);
-  }
-
-  // --- hollow cheeks, temple shadows, nasolabial folds
-  for (const s of [-1, 1]) {
-    let g = ctx.createRadialGradient((0.5 + s * FACE.cheekDX) * S, FACE.cheekY * S, 4, (0.5 + s * FACE.cheekDX) * S, FACE.cheekY * S, 78);
-    g.addColorStop(0, 'rgba(26,30,44,0.42)'); g.addColorStop(1, 'rgba(26,30,44,0)');
-    ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse((0.5 + s * FACE.cheekDX) * S, FACE.cheekY * S, 58, 80, s * 0.25, 0, Math.PI * 2); ctx.fill();
-    g = ctx.createRadialGradient((0.5 + s * 0.145) * S, 0.50 * S, 2, (0.5 + s * 0.145) * S, 0.50 * S, 46);
-    g.addColorStop(0, 'rgba(20,24,36,0.4)'); g.addColorStop(1, 'rgba(20,24,36,0)');
-    ctx.fillStyle = g; ctx.fillRect((0.5 + s * 0.145) * S - 46, 0.50 * S - 46, 92, 92);
-    // nasolabial crease
-    ctx.strokeStyle = 'rgba(40,32,46,0.5)'; ctx.lineWidth = 3.2;
-    ctx.beginPath(); ctx.moveTo((0.5 + s * 0.026) * S, 0.555 * S);
-    ctx.quadraticCurveTo((0.5 + s * 0.055) * S, 0.60 * S, (0.5 + s * 0.048) * S, 0.645 * S); ctx.stroke();
-  }
-
-  // --- nose shading
-  ctx.fillStyle = 'rgba(30,24,36,0.35)';
-  for (const s of [-1, 1]) { ctx.beginPath(); ctx.ellipse((0.5 + s * 0.012) * S, 0.548 * S, 5, 4, 0, 0, Math.PI * 2); ctx.fill(); }
-  ctx.strokeStyle = 'rgba(50,40,54,0.4)'; ctx.lineWidth = 2.5;
-  ctx.beginPath(); ctx.moveTo(0.482 * S, 0.47 * S); ctx.lineTo(0.478 * S, 0.545 * S); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(0.518 * S, 0.47 * S); ctx.lineTo(0.522 * S, 0.545 * S); ctx.stroke();
-
-  // --- eyebrows (sparse, wet, drooping)
-  ctx.strokeStyle = variant === 'sibling' ? 'rgba(20,18,22,0.55)' : 'rgba(16,14,20,0.62)';
-  ctx.lineWidth = 3;
-  for (const s of [-1, 1]) {
-    for (let k = 0; k < 40; k++) {
-      const bx = (0.5 + s * (FACE.browDX + (rng() - 0.5) * 0.04)) * S;
-      const by = FACE.browY * S + (rng() - 0.5) * 7 + s * (rng() - 0.5) * 8;
-      ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(bx + s * (3 + rng() * 4), by - 3 - rng() * 5); ctx.lineWidth = 1 + rng(); ctx.stroke();
+    if (v.socket === 'redRim') {
+      // ref 4: raw red rim around the socket + dark hollow
+      let g = ctx.createRadialGradient(ex, ey, 18, ex, ey, 96);
+      g.addColorStop(0, 'rgba(8,4,6,0.95)'); g.addColorStop(0.48, 'rgba(60,10,12,0.85)'); g.addColorStop(0.7, 'rgba(128,26,24,0.55)'); g.addColorStop(1, 'rgba(90,24,24,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(ex, ey + 4, 88, 70, 0, 0, Math.PI * 2); ctx.fill();
+    } else if (v.socket === 'hollow') {
+      // ref 7: soft sunken grey sockets with a dark upper crease (half-lidded doll eyes)
+      const g = ctx.createRadialGradient(ex, ey + 6, 8, ex, ey + 6, 72);
+      g.addColorStop(0, 'rgba(30,28,26,0.6)'); g.addColorStop(0.55, 'rgba(60,56,52,0.32)'); g.addColorStop(1, 'rgba(60,56,52,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(ex, ey + 6, 70, 54, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(14,12,14,0.85)'; ctx.lineWidth = 8; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(ex - 40, ey - 12); ctx.quadraticCurveTo(ex, ey - 30, ex + 40, ey - 12); ctx.stroke();
+      ctx.strokeStyle = 'rgba(20,18,18,0.55)'; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.moveTo(ex - 34, ey + 20); ctx.quadraticCurveTo(ex, ey + 30, ex + 34, ey + 20); ctx.stroke();
+    } else {
+      // refs 1,2,3,5: heavy black-purple rings around the eyes, darkest right at the socket
+      let g = ctx.createRadialGradient(ex, ey, 10, ex, ey, 92);
+      g.addColorStop(0, 'rgba(4,3,6,0.98)'); g.addColorStop(0.36, 'rgba(22,14,22,0.92)'); g.addColorStop(0.62, 'rgba(54,34,44,0.55)'); g.addColorStop(1, 'rgba(54,34,44,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(ex, ey + 4, 88, 72, 0, 0, Math.PI * 2); ctx.fill();
+      // dark circles sagging under the eye
+      g = ctx.createRadialGradient(ex, ey + 46, 2, ex, ey + 46, 58);
+      g.addColorStop(0, 'rgba(18,10,18,0.75)'); g.addColorStop(1, 'rgba(18,10,18,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(ex, ey + 44, 56, 36, 0, 0, Math.PI * 2); ctx.fill();
+      // stretched eyelid crease
+      ctx.strokeStyle = 'rgba(10,8,12,0.9)'; ctx.lineWidth = 6;
+      ctx.beginPath(); ctx.ellipse(ex, ey, 56, 42, 0, Math.PI * 1.04, Math.PI * 1.96); ctx.stroke();
     }
+    // fine red capillaries radiating from socket corner (refs 1, 5)
+    for (let k = 0; k < 4; k++) vein(ctx, ex + (k - 1.5) * 14, ey + 44, Math.PI / 2 + (k - 1.5) * 0.35, 30 + rng() * 30, 'rgba(110,24,28,0.55)', 1.3, rng, 1);
   }
 
-  // --- cracked lips (drawn here as base colour; geometry lips carry the same palette)
-  drawLips(ctx, S, v.lips, rng, variant);
-
-  // --- veins across forehead & temples
-  for (let i = 0; i < 14; i++) {
-    const x = (0.5 + (rng() - 0.5) * 0.22) * S, y = (0.42 + rng() * 0.18) * S;
-    vein(ctx, x, y, rng() * Math.PI * 2, 30 + rng() * 55, variant === 'shadow' ? 'rgba(120,140,180,0.25)' : 'rgba(58,70,100,0.5)', 1.5 + rng(), rng);
+  // ---------- protruding cheekbones & hollow cheeks
+  for (const s of [-1, 1]) {
+    let g = ctx.createRadialGradient((0.5 + s * 0.098) * S, 0.565 * S, 4, (0.5 + s * 0.098) * S, 0.565 * S, 70);
+    g.addColorStop(0, 'rgba(236,236,228,0.24)'); g.addColorStop(1, 'rgba(236,236,228,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse((0.5 + s * 0.098) * S, 0.565 * S, 44, 32, s * 0.2, 0, Math.PI * 2); ctx.fill();
+    g = ctx.createRadialGradient((0.5 + s * 0.105) * S, 0.64 * S, 4, (0.5 + s * 0.105) * S, 0.64 * S, 80);
+    g.addColorStop(0, 'rgba(18,20,28,0.5)'); g.addColorStop(1, 'rgba(18,20,28,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse((0.5 + s * 0.105) * S, 0.64 * S, 54, 74, s * 0.25, 0, Math.PI * 2); ctx.fill();
+    // nasolabial folds dragged up by the stretched smile
+    ctx.strokeStyle = 'rgba(34,24,32,0.62)'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo((0.5 + s * 0.026) * S, 0.548 * S); ctx.quadraticCurveTo((0.5 + s * 0.064) * S, 0.585 * S, (0.5 + s * 0.086) * S, 0.612 * S); ctx.stroke();
+    ctx.strokeStyle = 'rgba(240,240,232,0.14)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo((0.5 + s * 0.03) * S, 0.552 * S); ctx.quadraticCurveTo((0.5 + s * 0.066) * S, 0.587 * S, (0.5 + s * 0.088) * S, 0.614 * S); ctx.stroke();
   }
 
-  // --- scratches & dirt pores
-  for (let i = 0; i < 120; i++) {
-    const x = rng() * S, y = rng() * S, r = 1 + rng() * 2.2;
-    ctx.fillStyle = `rgba(${rng() < 0.5 ? '30,26,34' : '226,228,222'},${0.08 + rng() * 0.2})`;
-    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
-  }
-  for (let i = 0; i < 5; i++) {
-    const x = (0.5 + (rng() - 0.5) * 0.16) * S, y = (0.43 + rng() * 0.25) * S;
-    ctx.save(); ctx.translate(x, y); ctx.rotate(-0.3 + rng() * 0.6);
-    ctx.strokeStyle = 'rgba(86,28,32,0.55)'; ctx.lineWidth = 1.6;
-    ctx.beginPath(); ctx.moveTo(-14 - rng() * 10, 0); ctx.lineTo(14 + rng() * 10, 0); ctx.stroke(); ctx.restore();
+  // ---------- nose: deep shadowed sides + two black nostril holes (refs 1,3)
+  ctx.strokeStyle = 'rgba(26,18,26,0.55)'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(0.482 * S, 0.46 * S); ctx.lineTo(0.476 * S, 0.542 * S); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0.518 * S, 0.46 * S); ctx.lineTo(0.524 * S, 0.542 * S); ctx.stroke();
+  ctx.fillStyle = 'rgba(8,5,8,0.92)';
+  for (const s of [-1, 1]) { ctx.beginPath(); ctx.ellipse((0.5 + s * 0.014) * S, 0.552 * S, 10, 13, s * 0.15, 0, Math.PI * 2); ctx.fill(); }
+  // nose highlight
+  ctx.fillStyle = 'rgba(240,240,232,0.14)'; ctx.beginPath(); ctx.ellipse(0.5 * S, 0.515 * S, 8, 28, 0, 0, Math.PI * 2); ctx.fill();
+
+  // ---------- eyebrows (sparse, wet, drooping)
+  ctx.strokeStyle = 'rgba(12,10,14,0.66)'; ctx.lineWidth = 3;
+  for (const s of [-1, 1]) for (let k = 0; k < 34; k++) {
+    const bx = (0.5 + s * (FACE.browDX + (rng() - 0.5) * 0.04)) * S, by = FACE.browY * S + (rng() - 0.5) * 7 + s * (rng() - 0.5) * 8;
+    ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(bx + s * (3 + rng() * 4), by - 3 - rng() * 5); ctx.lineWidth = 1 + rng(); ctx.stroke();
   }
 
-  // --- variant-specific wounds
-  if (v.wound === 'bloodTearRight') {
-    // blood tears from the left eye (viewer's left) + dripping at mouth corner
-    const ex = ex1, ey2 = ey + 18;
-    ctx.fillStyle = 'rgba(86,10,14,0.9)';
-    ctx.beginPath(); ctx.ellipse(ex, ey2 + 4, 11, 7, 0, 0, Math.PI * 2); ctx.fill();
-    drip(ctx, ex - 1, ey2 + 6, 120 + rng() * 20, 6.5, 'rgba(86,10,14,0.92)', rng);
-    drip(ctx, ex + 6, ey2 + 10, 66, 3.4, 'rgba(66,6,10,0.9)', rng);
-    drip(ctx, 0.5 * S + 30, 0.615 * S, 80, 6.5, 'rgba(92,8,12,0.92)', rng);
-    drip(ctx, 0.5 * S + 42, 0.612 * S, 42, 3.6, 'rgba(92,8,12,0.88)', rng);
-    splatter(ctx, 0.5 * S + 34, 0.66 * S, 34, 14, 'rgba(86,8,12,0.75)', rng);
-  } else if (v.wound === 'smileBlood') {
-    // blood smeared around a torn smile, dried lines down chin
-    const my = FACE.mouthY * S;
-    ctx.strokeStyle = 'rgba(92,8,12,0.85)'; ctx.lineWidth = 10; ctx.lineCap = 'round';
-    ctx.beginPath(); ctx.moveTo(0.5 * S - 52, my + 4); ctx.quadraticCurveTo(0.5 * S, my - 12, 0.5 * S + 52, my + 4); ctx.stroke();
-    for (const dx of [-46, -30, -8, 12, 32, 46]) drip(ctx, 0.5 * S + dx, my + 12, 40 + rng() * 70, 4 + rng() * 2.5, 'rgba(88,8,12,0.9)', rng);
-    splatter(ctx, 0.5 * S, my + 20, 60, 26, 'rgba(84,8,12,0.7)', rng);
-    drip(ctx, ex2, ey + 20, 110, 7, 'rgba(90,8,12,0.9)', rng);
-  } else if (v.wound === 'neckBruise') {
-    // bruised handprint on the neck area (bottom of UV) and dried blood from ear
-    ctx.fillStyle = 'rgba(48,24,58,0.5)';
-    for (let i = 0; i < 5; i++) { ctx.beginPath(); ctx.ellipse(0.5 * S + (i - 2) * 17, 0.735 * S, 10, 26, (i - 2) * 0.12, 0, Math.PI * 2); ctx.fill(); }
-    ctx.fillStyle = 'rgba(70,16,28,0.55)'; ctx.beginPath(); ctx.ellipse(0.5 * S, 0.72 * S, 40, 14, 0, 0, Math.PI * 2); ctx.fill();
-    drip(ctx, 0.5 * S + 128, 0.50 * S, 70, 6, 'rgba(80,8,12,0.9)', rng);
-  } else if (v.wound === 'blackTears') {
-    // glossy black tears seeping from the eyes & a thin smear from the mouth
-    for (const ex of [ex1, ex2]) {
-      ctx.fillStyle = 'rgba(6,6,10,0.94)';
-      ctx.beginPath(); ctx.ellipse(ex, ey + 16, 9, 6, 0, 0, Math.PI * 2); ctx.fill();
-      drip(ctx, ex - 1, ey + 18, 86 + rng() * 34, 4.2, 'rgba(6,6,10,0.94)', rng);
-      drip(ctx, ex + 4, ey + 22, 52 + rng() * 40, 2.4, 'rgba(6,6,10,0.9)', rng);
+  // ---------- mouth base painting
+  if (v.mouth === 'sewn' || v.mouth === 'sewnSlight') {
+    // ref 2: pale lips closed with thick black thread X-stitches
+    const w = (v.mouth === 'sewn' ? 0.052 : 0.042) * S, hh = 0.014 * S;
+    ctx.fillStyle = `rgb(${v.lips[0]},${v.lips[1]},${v.lips[2]})`;
+    ctx.beginPath(); ctx.ellipse(0.5 * S, my, w, hh * 1.9, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(8,6,8,0.96)'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(0.5 * S - w * 0.92, my + 1); ctx.quadraticCurveTo(0.5 * S, my + 4, 0.5 * S + w * 0.92, my + 1); ctx.stroke();
+    const nSt = v.mouth === 'sewn' ? 6 : 4;
+    for (let i = 0; i < nSt; i++) {
+      const x = 0.5 * S - w * 0.7 + (i / (nSt - 1)) * w * 1.4;
+      ctx.strokeStyle = 'rgba(6,5,8,0.97)'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(x - 13, my - 13); ctx.lineTo(x + 13, my + 13); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x + 13, my - 13); ctx.lineTo(x - 13, my + 13); ctx.stroke();
+      // thread knot & wound rim
+      ctx.fillStyle = 'rgba(60,14,18,0.75)'; ctx.beginPath(); ctx.arc(x, my, 3.5, 0, 6.28); ctx.fill();
     }
-    ctx.fillStyle = 'rgba(8,8,12,0.85)';
-    ctx.beginPath(); ctx.ellipse(0.5 * S, 0.612 * S, 18, 5, 0, 0, Math.PI * 2); ctx.fill();
-    drip(ctx, 0.5 * S, 0.616 * S, 46, 3.4, 'rgba(8,8,12,0.9)', rng);
+    // red raw stitching holes
+    ctx.fillStyle = 'rgba(96,16,18,0.7)';
+    for (let i = 0; i < nSt * 2; i++) { const x = 0.5 * S - w * 0.8 + rng() * w * 1.6; ctx.beginPath(); ctx.arc(x, my + (rng() - 0.5) * 20, 2 + rng() * 1.6, 0, 6.28); ctx.fill(); }
+  } else if (v.mouth === 'wide') {
+    // refs 1,4: grin stretched ear-to-ear with lifted corners; geometry carries teeth/gums, texture paints the dark maw + wet red inner lip
+    const w = 0.072 * S, hh = 0.030 * S;
+    const grd = ctx.createRadialGradient(0.5 * S, my, 8, 0.5 * S, my, w);
+    grd.addColorStop(0, 'rgba(6,3,5,0.98)'); grd.addColorStop(0.72, 'rgba(54,10,14,0.94)'); grd.addColorStop(1, 'rgba(120,30,32,0.75)');
+    ctx.fillStyle = grd;
+    ctx.beginPath(); ctx.moveTo(0.5 * S - w, my - 4);
+    ctx.quadraticCurveTo(0.5 * S - w * 0.5, my - hh * 1.5, 0.5 * S, my - hh * 1.1);
+    ctx.quadraticCurveTo(0.5 * S + w * 0.5, my - hh * 1.5, 0.5 * S + w, my - 4);
+    ctx.quadraticCurveTo(0.5 * S + w * 0.55, my + hh * 1.9, 0.5 * S, my + hh * 1.55);
+    ctx.quadraticCurveTo(0.5 * S - w * 0.55, my + hh * 1.9, 0.5 * S - w, my - 4);
+    ctx.closePath(); ctx.fill();
+    // wet lips outline + lifted corners curling toward the cheekbones (ref 1)
+    ctx.strokeStyle = 'rgba(128,34,38,0.85)'; ctx.lineWidth = 6; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(0.5 * S - w * 1.02, my - 6); ctx.quadraticCurveTo(0.5 * S, my - hh * 1.9, 0.5 * S + w * 1.02, my - 6); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0.5 * S - w * 1.02, my - 6); ctx.quadraticCurveTo(0.5 * S, my + hh * 2.1, 0.5 * S + w * 1.02, my - 6); ctx.stroke();
+    // stretched wound corners
+    for (const s of [-1, 1]) {
+      ctx.strokeStyle = 'rgba(70,14,18,0.8)'; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.moveTo(0.5 * S + s * w, my - 5); ctx.quadraticCurveTo(0.5 * S + s * (w + 26), my - 16, 0.5 * S + s * (w + 40), my - 40); ctx.stroke();
+      ctx.fillStyle = 'rgba(110,16,20,0.7)'; ctx.beginPath(); ctx.ellipse(0.5 * S + s * (w + 12), my - 8, 8, 4, s * 0.5, 0, 6.28); ctx.fill();
+    }
+    // blood dribbling from the corners
+    for (const dx of [-w * 0.9, -w * 0.35, w * 0.3, w * 0.88]) drip(ctx, 0.5 * S + dx, my + hh * 1.4, 30 + rng() * 80, 3 + rng() * 3, 'rgba(96,10,14,0.85)', rng);
+  } else {
+    // ref 7: small mouth smeared with dark bloody dirt
+    const w = 0.026 * S, hh = 0.010 * S;
+    ctx.fillStyle = `rgb(${v.lips[0]},${v.lips[1]},${v.lips[2]})`;
+    ctx.beginPath(); ctx.ellipse(0.5 * S, my, w, hh * 2.0, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(14,8,10,0.9)'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(0.5 * S - w, my); ctx.quadraticCurveTo(0.5 * S, my + 5, 0.5 * S + w, my); ctx.stroke();
+    // dark smear around the mouth & chin
+    for (let i = 0; i < 14; i++) {
+      const x = 0.5 * S + (rng() - 0.5) * 110, y = my + 6 + rng() * 36;
+      const g = ctx.createRadialGradient(x, y, 0, x, y, 14 + rng() * 22);
+      g.addColorStop(0, `rgba(${54 + rng() * 20 | 0},${20 + rng() * 12 | 0},${16 + rng() * 10 | 0},${0.28 + rng() * 0.24})`); g.addColorStop(1, 'rgba(54,20,16,0)');
+      ctx.fillStyle = g; ctx.fillRect(x - 40, y - 40, 80, 80);
+    }
+    drip(ctx, 0.5 * S + 14, my + 8, 34, 3.4, 'rgba(58,16,14,0.6)', rng);
   }
 
-  // ---------------- bump map
-  paintGray(cBump, v.seed + 5, 9, 128, 46, 5);
+  // ---------- veins across forehead & temples (refs 1, 5)
+  const nVeins = Math.floor(10 + (v.veins || 0.5) * 14);
+  for (let i = 0; i < nVeins; i++) {
+    const x = (0.5 + (rng() - 0.5) * 0.24) * S, y = (0.36 + rng() * 0.2) * S;
+    vein(ctx, x, y, rng() * Math.PI * 2, 34 + rng() * 70, 'rgba(70,44,70,0.5)', 1.4 + rng() * 1.2, rng);
+  }
+  for (let i = 0; i < 8; i++) { const x = (0.5 + (rng() - 0.5) * 0.2) * S, y = (0.5 + rng() * 0.16) * S; vein(ctx, x, y, (rng() - 0.5) * 2, 26 + rng() * 40, 'rgba(108,40,44,0.42)', 1.1 + rng(), rng); }
+
+  // ---------- pores, scratches & dirt
+  for (let i = 0; i < 160; i++) { const x = rng() * S, y = rng() * S, r = 0.8 + rng() * 2.2; ctx.fillStyle = `rgba(${rng() < 0.5 ? '30,26,34' : '226,228,222'},${0.06 + rng() * 0.18})`; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); }
+  for (let i = 0; i < 5; i++) { const x = (0.5 + (rng() - 0.5) * 0.18) * S, y = (0.42 + rng() * 0.26) * S; ctx.save(); ctx.translate(x, y); ctx.rotate(-0.3 + rng() * 0.6); ctx.strokeStyle = 'rgba(86,28,32,0.5)'; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.moveTo(-14 - rng() * 10, 0); ctx.lineTo(14 + rng() * 10, 0); ctx.stroke(); ctx.restore(); }
+
+  // ---------- wet strand shadows across the forehead & cheeks (hair glued to skin, refs 1, 5)
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 9; i++) {
+    const x0 = (0.36 + rng() * 0.28) * S, y0 = (0.30 + rng() * 0.05) * S, len = 90 + rng() * 140;
+    ctx.strokeStyle = `rgba(10,8,10,${0.25 + rng() * 0.3})`; ctx.lineWidth = 1.2 + rng() * 1.8;
+    ctx.beginPath(); ctx.moveTo(x0, y0); ctx.quadraticCurveTo(x0 + (rng() - 0.5) * 40, y0 + len * 0.5, x0 + (rng() - 0.5) * 60, y0 + len); ctx.stroke();
+  }
+
+  // ================= bump map
+  paintGray(cBump, v.seed + 5, 9, 128, 44, 5);
   const b = cBump.getContext('2d');
-  // pores
-  for (let i = 0; i < 2600; i++) {
-    const x = rng() * S, y = rng() * S, r = 0.7 + rng() * 1.6;
-    b.fillStyle = `rgba(40,40,40,${0.15 + rng() * 0.25})`;
-    b.beginPath(); b.arc(x, y, r, 0, Math.PI * 2); b.fill();
-  }
-  // deep sockets
+  for (let i = 0; i < 3200; i++) { const x = rng() * S, y = rng() * S, r = 0.7 + rng() * 1.7; b.fillStyle = `rgba(40,40,40,${0.15 + rng() * 0.25})`; b.beginPath(); b.arc(x, y, r, 0, Math.PI * 2); b.fill(); }
+  // deep socket pits
   for (const ex of [ex1, ex2]) {
-    const g = b.createRadialGradient(ex, ey, 4, ex, ey, 76);
-    g.addColorStop(0, 'rgba(10,10,10,0.95)'); g.addColorStop(0.6, 'rgba(70,70,70,0.7)'); g.addColorStop(1, 'rgba(128,128,128,0)');
-    b.fillStyle = g; b.beginPath(); b.ellipse(ex, ey, 72, 56, 0, 0, Math.PI * 2); b.fill();
+    const g = b.createRadialGradient(ex, ey, 4, ex, ey, 84);
+    g.addColorStop(0, 'rgba(6,6,6,0.98)'); g.addColorStop(0.55, 'rgba(60,60,60,0.75)'); g.addColorStop(1, 'rgba(128,128,128,0)');
+    b.fillStyle = g; b.beginPath(); b.ellipse(ex, ey, 80, 62, 0, 0, Math.PI * 2); b.fill();
   }
+  // cheekbone bulge & sunken cheek pits
+  for (const s of [-1, 1]) {
+    let g = b.createRadialGradient((0.5 + s * 0.098) * S, 0.565 * S, 2, (0.5 + s * 0.098) * S, 0.565 * S, 54);
+    g.addColorStop(0, 'rgba(230,230,230,0.55)'); g.addColorStop(1, 'rgba(128,128,128,0)');
+    b.fillStyle = g; b.beginPath(); b.arc((0.5 + s * 0.098) * S, 0.565 * S, 54, 0, 6.28); b.fill();
+    g = b.createRadialGradient((0.5 + s * 0.105) * S, 0.64 * S, 2, (0.5 + s * 0.105) * S, 0.64 * S, 60);
+    g.addColorStop(0, 'rgba(30,30,30,0.6)'); g.addColorStop(1, 'rgba(128,128,128,0)');
+    b.fillStyle = g; b.beginPath(); b.arc((0.5 + s * 0.105) * S, 0.64 * S, 60, 0, 6.28); b.fill();
+  }
+  // nostril pits
+  b.fillStyle = 'rgba(8,8,8,0.95)';
+  for (const s of [-1, 1]) { b.beginPath(); b.ellipse((0.5 + s * 0.014) * S, 0.552 * S, 10, 13, s * 0.15, 0, Math.PI * 2); b.fill(); }
   // wrinkle creases
   b.strokeStyle = 'rgba(20,20,20,0.55)'; b.lineWidth = 2;
-  for (let i = 0; i < 26; i++) {
-    const x = (0.5 + (rng() - 0.5) * 0.2) * S, y = (0.43 + rng() * 0.27) * S;
-    b.beginPath(); b.moveTo(x, y); b.quadraticCurveTo(x + (rng() - 0.5) * 22, y + 8, x + (rng() - 0.5) * 34, y + 3 + rng() * 8); b.stroke();
-  }
+  for (let i = 0; i < 26; i++) { const x = (0.5 + (rng() - 0.5) * 0.2) * S, y = (0.42 + rng() * 0.27) * S; b.beginPath(); b.moveTo(x, y); b.quadraticCurveTo(x + (rng() - 0.5) * 22, y + 8, x + (rng() - 0.5) * 34, y + 3 + rng() * 8); b.stroke(); }
   // raised veins
-  for (let i = 0; i < 12; i++) {
-    const x = (0.5 + (rng() - 0.5) * 0.2) * S, y = (0.42 + rng() * 0.2) * S;
-    vein(b, x, y, rng() * Math.PI * 2, 26 + rng() * 40, 'rgba(225,225,225,0.55)', 2, rng);
-  }
-  // lip cracks
-  drawLipCracks(b, S, 'rgba(10,10,10,0.8)', rng);
-  // blood drips slightly raised
-  if (v.wound === 'bloodTearRight' || v.wound === 'smileBlood') {
-    b.fillStyle = 'rgba(210,210,210,0.6)'; b.beginPath(); b.ellipse(ex1, ey + 70, 8, 68, 0, 0, Math.PI * 2); b.fill();
-  }
+  for (let i = 0; i < 16; i++) { const x = (0.5 + (rng() - 0.5) * 0.22) * S, y = (0.36 + rng() * 0.24) * S; vein(b, x, y, rng() * Math.PI * 2, 26 + rng() * 46, 'rgba(225,225,225,0.5)', 2, rng); }
+  // crack ridges for porcelain skin
+  if (v.cracks > 0.3) for (let i = 0; i < 12; i++) crack(b, rng() * S, (0.2 + rng() * 0.6) * S, 40 + rng() * 100, rng() * 6.28, 'rgba(22,22,22,0.85)', 2, rng, 0.85);
+  // stretched mouth rim raised
+  if (v.mouth === 'wide') { b.strokeStyle = 'rgba(210,210,210,0.55)'; b.lineWidth = 9; b.beginPath(); b.moveTo(0.5 * S - 0.072 * S, my - 5); b.quadraticCurveTo(0.5 * S, my - 0.06 * S, 0.5 * S + 0.072 * S, my - 5); b.stroke(); }
+  if (v.mouth === 'sewn' || v.mouth === 'sewnSlight') { b.strokeStyle = 'rgba(235,235,235,0.75)'; b.lineWidth = 5; for (let i = 0; i < 5; i++) { const x = 0.5 * S - 0.04 * S + i * 0.02 * S; b.beginPath(); b.moveTo(x - 12, my - 12); b.lineTo(x + 12, my + 12); b.moveTo(x + 12, my - 12); b.lineTo(x - 12, my + 12); b.stroke(); } }
 
-  // ---------------- roughness map (white = rough/matte, black = glossy wet)
+  // ================= roughness map (white = matte, black = wet/glossy)
   paintGray(cRough, v.seed + 9, 5, 168, 24, 4);
   const r = cRough.getContext('2d');
-  // wet blood / tears glossy
-  r.fillStyle = 'rgba(18,18,18,0.95)';
-  if (v.wound === 'bloodTearRight') {
-    r.beginPath(); r.ellipse(ex1, ey + 84, 9, 86, 0, 0, Math.PI * 2); r.fill();
-    r.fillRect(0.5 * S + 24, 0.612 * S, 20, 85);
-  } else if (v.wound === 'smileBlood') {
-    r.fillRect(0.5 * S - 56, FACE.mouthY * S - 4, 112, 34);
-  } else if (v.wound === 'blackTears') {
-    r.beginPath(); r.ellipse(ex1, ey + 84, 8, 78, 0, 0, Math.PI * 2); r.fill();
-    r.beginPath(); r.ellipse(ex2, ey + 84, 8, 78, 0, 0, Math.PI * 2); r.fill();
-    r.fillRect(0.5 * S - 28, 0.60 * S, 56, 70);
-  }
-  // glossy lips area
-  r.fillStyle = 'rgba(60,60,60,0.7)';
-  void 0;
-  r.beginPath(); r.ellipse(0.5 * S, FACE.mouthY * S, 54, 22, 0, 0, Math.PI * 2); r.fill();
-  // damp forehead sheen
-  r.fillStyle = 'rgba(96,96,96,0.35)'; r.beginPath(); r.ellipse(0.5 * S, 0.37 * S, 110, 50, 0, 0, Math.PI * 2); r.fill();
-  if (variant === 'shadow') {
-    r.fillStyle = 'rgba(12,12,12,0.9)'; r.fillRect(0, 0, S, S);
-  }
+  // glossy wet sheen: forehead, cheeks (ref 1 & 5 damp skin), mouth & eyes
+  r.fillStyle = 'rgba(40,40,40,0.55)';
+  for (let i = 0; i < 8; i++) { const x = (0.5 + (rng() - 0.5) * 0.24) * S, y = (0.34 + rng() * 0.3) * S; r.beginPath(); r.ellipse(x, y, 40 + rng() * 70, 26 + rng() * 40, rng() * 3, 0, Math.PI * 2); r.fill(); }
+  r.fillStyle = 'rgba(18,18,18,0.9)'; r.beginPath(); r.ellipse(0.5 * S, my, 0.075 * S, 0.034 * S, 0, 0, Math.PI * 2); r.fill();
+  for (const ex of [ex1, ex2]) { r.beginPath(); r.ellipse(ex, ey + 22, 60, 44, 0, 0, Math.PI * 2); r.fill(); }
+  // wet hair strands glossy
+  r.strokeStyle = 'rgba(30,30,30,0.7)'; r.lineWidth = 4;
+  for (let i = 0; i < 7; i++) { const x0 = (0.38 + rng() * 0.24) * S, y0 = 0.30 * S; r.beginPath(); r.moveTo(x0, y0); r.quadraticCurveTo(x0 + (rng() - 0.5) * 30, y0 + 70, x0 + (rng() - 0.5) * 40, y0 + 140 + rng() * 60); r.stroke(); }
+  if (variant === 'shadow' || variant === 'announcer') { r.fillStyle = 'rgba(14,14,14,0.85)'; r.fillRect(0, 0, S, S); }
 
-  return {
-    map: canvasTexture(cMap, { srgb: true }),
-    bumpMap: canvasTexture(cBump, { srgb: false }),
-    roughnessMap: canvasTexture(cRough, { srgb: false })
-  };
+  return { map: canvasTexture(cMap, { srgb: true }), bumpMap: canvasTexture(cBump, { srgb: false }), roughnessMap: canvasTexture(cRough, { srgb: false }) };
 }
 
-function drawLips(ctx, S, lipCol, rng, variant) {
-  const cx = 0.5 * S, cy = FACE.mouthY * S, hw = (variant === 'student' ? 0.056 : 0.040) * S, hh = (variant === 'student' ? 0.024 : 0.018) * S;
-  const [rr, gg, bb] = lipCol;
-  // upper lip (cupid's bow)
-  ctx.fillStyle = `rgb(${rr},${gg},${bb})`;
-  ctx.beginPath();
-  ctx.moveTo(cx - hw, cy);
-  ctx.quadraticCurveTo(cx - hw * 0.5, cy - hh * 1.5, cx - hw * 0.14, cy - hh * 0.55);
-  ctx.quadraticCurveTo(cx, cy - hh * 1.0, cx + hw * 0.14, cy - hh * 0.55);
-  ctx.quadraticCurveTo(cx + hw * 0.5, cy - hh * 1.5, cx + hw, cy);
-  ctx.quadraticCurveTo(cx, cy + hh * 0.55, cx - hw, cy);
-  ctx.closePath(); ctx.fill();
-  // lower lip
-  ctx.beginPath();
-  ctx.moveTo(cx - hw * 0.9, cy + hh * 0.15);
-  ctx.quadraticCurveTo(cx, cy + hh * 2.1, cx + hw * 0.9, cy + hh * 0.15);
-  ctx.quadraticCurveTo(cx, cy + hh * 0.5, cx - hw * 0.9, cy + hh * 0.15);
-  ctx.closePath(); ctx.fill();
-  // dark mouth seam
-  ctx.strokeStyle = 'rgba(12,6,10,0.95)'; ctx.lineWidth = (variant === 'student' ? 5 : 3.4); ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(cx - hw * (variant === 'student' ? 1.15 : 1), cy + 1);
-  ctx.quadraticCurveTo(cx, cy + (variant === 'student' ? 6 : 2), cx + hw * (variant === 'student' ? 1.15 : 1), cy + 1); ctx.stroke();
-  if (variant === 'student') {
-    // stretched smile corners
-    ctx.strokeStyle = 'rgba(44,16,24,0.8)'; ctx.lineWidth = 3;
-    ctx.beginPath(); ctx.moveTo(cx - hw * 1.15, cy + 1); ctx.quadraticCurveTo(cx - hw * 1.4, cy - 8, cx - hw * 1.5, cy - 18); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(cx + hw * 1.15, cy + 1); ctx.quadraticCurveTo(cx + hw * 1.4, cy - 8, cx + hw * 1.5, cy - 18); ctx.stroke();
-  }
-  // lip highlight (wet chapped gleam)
-  ctx.fillStyle = 'rgba(220,200,200,0.16)';
-  ctx.beginPath(); ctx.ellipse(cx - hw * 0.25, cy + hh * 0.85, hw * 0.3, hh * 0.32, -0.15, 0, Math.PI * 2); ctx.fill();
-}
-function drawLipCracks(ctx, S, color, rng) {
-  const cx = 0.5 * S, cy = FACE.mouthY * S, hw = 0.052 * S, hh = 0.022 * S;
-  ctx.strokeStyle = color; ctx.lineWidth = 1.6;
-  for (let i = 0; i < 22; i++) {
-    const x = cx + (rng() - 0.5) * hw * 2, top = cy - hh * (0.4 + rng() * 0.8);
-    ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x + (rng() - 0.5) * 4, cy + hh * (0.2 + rng() * 0.9)); ctx.stroke();
-  }
-}
-
-// ------------------------------------------------------------------ eyes
+// ------------------------------------------------------------------ eyes (reference-driven)
 function makeEyeMaps(variant) {
+  const style = (SKIN_VARIANTS[variant] || SKIN_VARIANTS.longhair).eye || 'cloudy';
   const S = 512;
   const c = makeCanvas(S);
   const ctx = c.getContext('2d');
-  const rng = makeRng(101 + variant.length * 13);
-  // sclera base
-  const g = ctx.createRadialGradient(S / 2, S / 2, 30, S / 2, S / 2, S / 2);
-  if (variant === 'sibling') { g.addColorStop(0, '#efe9da'); g.addColorStop(0.65, '#d6ccb8'); g.addColorStop(1, '#a89c88'); }
-  else if (variant === 'shadow') { g.addColorStop(0, '#c8d6e0'); g.addColorStop(0.6, '#8ea0b0'); g.addColorStop(1, '#2a3440'); }
-  else { g.addColorStop(0, '#efe9da'); g.addColorStop(0.65, '#d8cfbc'); g.addColorStop(1, '#b5a794'); }
+  const rng = makeRng(101 + variant.length * 13 + variant.charCodeAt(0));
+  // ---- sclera
+  if (style === 'black' || style === 'glint' || style === 'deep') {
+    // pitch-black eyeball with the faintest wet reflection
+    const g = ctx.createRadialGradient(S / 2, S / 2, 10, S / 2, S / 2, S / 2);
+    g.addColorStop(0, '#0a0a0e'); g.addColorStop(0.6, '#050507'); g.addColorStop(1, '#000');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, S, S);
+    // tiny white glint / dot pupil (refs 2,3,5)
+    const dotR = style === 'black' ? S * 0.045 : S * 0.085;
+    const ox = style === 'black' ? (variant === 'mirror' ? 0.02 : 0) * S : 0;
+    const g2 = ctx.createRadialGradient(S / 2 + ox, S / 2, 1, S / 2 + ox, S / 2, dotR * 1.6);
+    g2.addColorStop(0, 'rgba(245,246,240,0.98)'); g2.addColorStop(0.55, 'rgba(220,224,220,0.85)'); g2.addColorStop(1, 'rgba(180,186,188,0)');
+    ctx.fillStyle = g2; ctx.beginPath(); ctx.arc(S / 2 + ox, S / 2, dotR * 1.6, 0, Math.PI * 2); ctx.fill();
+    // faint eyelid rim shadow & wet rim highlight
+    const rim = ctx.createRadialGradient(S / 2, S / 2, S * 0.34, S / 2, S / 2, S * 0.5);
+    rim.addColorStop(0, 'rgba(0,0,0,0)'); rim.addColorStop(0.8, 'rgba(50,20,22,0.35)'); rim.addColorStop(1, 'rgba(10,4,6,0.9)');
+    ctx.fillStyle = rim; ctx.fillRect(0, 0, S, S);
+    ctx.fillStyle = 'rgba(220,230,235,0.22)'; ctx.beginPath(); ctx.ellipse(S * 0.36, S * 0.32, S * 0.08, S * 0.05, -0.5, 0, 6.28); ctx.fill();
+    return { map: canvasTexture(c, { srgb: true }) };
+  }
+  if (style === 'half') {
+    // ref 7: pale grey cloudy eye seen between half-closed lids with dark lashes above & below
+    const g = ctx.createLinearGradient(0, 0, 0, S);
+    g.addColorStop(0, '#8a8a80'); g.addColorStop(0.5, '#c8c4b4'); g.addColorStop(1, '#8e887a');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, S, S);
+    // cloudy iris
+    const ig = ctx.createRadialGradient(S / 2, S / 2, S * 0.05, S / 2, S / 2, S * 0.26);
+    ig.addColorStop(0, 'rgba(60,58,60,0.85)'); ig.addColorStop(0.5, 'rgba(120,116,112,0.6)'); ig.addColorStop(1, 'rgba(150,146,138,0)');
+    ctx.fillStyle = ig; ctx.beginPath(); ctx.arc(S / 2, S / 2, S * 0.26, 0, 6.28); ctx.fill();
+    // heavy upper lid + lashes (horizontal band across the top half)
+    ctx.fillStyle = 'rgba(10,10,12,0.95)'; ctx.fillRect(0, 0, S, S * 0.30);
+    ctx.beginPath(); ctx.moveTo(0, S * 0.30); ctx.quadraticCurveTo(S / 2, S * 0.42, S, S * 0.30); ctx.lineTo(S, 0); ctx.lineTo(0, 0); ctx.closePath(); ctx.fill();
+    for (let i = 0; i < 26; i++) { const x = (i / 25) * S; ctx.strokeStyle = 'rgba(8,8,10,0.9)'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x, S * 0.33 + Math.sin(i) * 4); ctx.lineTo(x + (rng() - 0.5) * 10, S * 0.30 + 22 + rng() * 14); ctx.stroke(); }
+    // lower lash line
+    ctx.strokeStyle = 'rgba(30,26,24,0.7)'; ctx.lineWidth = 8; ctx.beginPath(); ctx.moveTo(0, S * 0.72); ctx.quadraticCurveTo(S / 2, S * 0.80, S, S * 0.72); ctx.stroke();
+    // wet film speckles
+    for (let i = 0; i < 60; i++) { ctx.fillStyle = 'rgba(240,240,230,0.10)'; ctx.beginPath(); ctx.arc(rng() * S, S * 0.35 + rng() * S * 0.4, 1 + rng() * 2, 0, 6.28); ctx.fill(); }
+    return { map: canvasTexture(c, { srgb: true }) };
+  }
+  // 'cloudy' (refs 1, 4): bulging white sclera, grey cloudy iris, tiny black pinpoint pupil, red rim, fine veins
+  const g = ctx.createRadialGradient(S / 2, S / 2, 40, S / 2, S / 2, S / 2);
+  g.addColorStop(0, '#f0ece0'); g.addColorStop(0.62, '#dcd6c6'); g.addColorStop(0.86, '#b8aea0'); g.addColorStop(1, '#8a7e74');
   ctx.fillStyle = g; ctx.fillRect(0, 0, S, S);
-  // blood vessels creeping from the rim toward the iris
-  const nV = variant === 'sibling' || variant === 'shadow' ? 14 : 46;
-  for (let i = 0; i < nV; i++) {
-    const a = rng() * Math.PI * 2, r0 = S * (0.36 + rng() * 0.1);
-    const x = S / 2 + Math.cos(a) * r0, y = S / 2 + Math.sin(a) * r0;
-    vein(ctx, x, y, a + Math.PI + (rng() - 0.5) * 0.5, 70 + rng() * 130, variant === 'sibling' ? 'rgba(40,30,34,0.6)' : `rgba(${120 + rng() * 40 | 0},${14 + rng() * 16 | 0},${18 + rng() * 14 | 0},0.75)`, 1.2 + rng() * 2, rng, 1);
-  }
-  if (variant !== 'sibling' && variant !== 'shadow') {
-    // burst capillaries
-    for (let i = 0; i < 18; i++) {
-      const a = rng() * Math.PI * 2, r = 150 + rng() * 60;
-      splatter(ctx, S / 2 + Math.cos(a) * r, S / 2 + Math.sin(a) * r, 16, 8, 'rgba(140,20,24,0.55)', rng);
-    }
-  }
-  // iris
-  const irisR = variant === 'sibling' ? S * 0.22 : S * 0.215;
-  let ig = ctx.createRadialGradient(S / 2, S / 2, irisR * 0.2, S / 2, S / 2, irisR);
-  if (variant === 'sibling') { ig.addColorStop(0, '#6a6a78'); ig.addColorStop(0.55, '#2e2e3a'); ig.addColorStop(0.88, '#101018'); ig.addColorStop(1, '#050508'); }
-  else if (variant === 'shadow') { ig.addColorStop(0, '#e8f4ff'); ig.addColorStop(0.5, '#9fd0ff'); ig.addColorStop(1, '#1b3a54'); }
-  else { ig.addColorStop(0, '#c4d0d2'); ig.addColorStop(0.45, '#8c9ea4'); ig.addColorStop(0.85, '#4e6068'); ig.addColorStop(1, '#16242c'); }
+  // red rim around the eye edge (ref 4)
+  const rim = ctx.createRadialGradient(S / 2, S / 2, S * 0.36, S / 2, S / 2, S * 0.5);
+  rim.addColorStop(0, 'rgba(120,20,20,0)'); rim.addColorStop(0.72, 'rgba(130,24,22,0.65)'); rim.addColorStop(1, 'rgba(80,10,12,0.95)');
+  ctx.fillStyle = rim; ctx.fillRect(0, 0, S, S);
+  // blood vessels creeping from the rim
+  for (let i = 0; i < 26; i++) { const a = rng() * Math.PI * 2, r0 = S * (0.36 + rng() * 0.1); vein(ctx, S / 2 + Math.cos(a) * r0, S / 2 + Math.sin(a) * r0, a + Math.PI + (rng() - 0.5) * 0.4, 40 + rng() * 90, 'rgba(130,26,28,0.7)', 1.4 + rng() * 1.6, rng, 1); }
+  // cloudy grey iris with milky cataract film
+  const irisR = S * 0.27;
+  const ig = ctx.createRadialGradient(S / 2, S / 2, irisR * 0.15, S / 2, S / 2, irisR);
+  ig.addColorStop(0, '#7c8488'); ig.addColorStop(0.5, '#a8b0b2'); ig.addColorStop(0.86, '#6a7478'); ig.addColorStop(1, '#2a3236');
   ctx.fillStyle = ig; ctx.beginPath(); ctx.arc(S / 2, S / 2, irisR, 0, Math.PI * 2); ctx.fill();
-  // iris fibres
   ctx.save(); ctx.beginPath(); ctx.arc(S / 2, S / 2, irisR, 0, Math.PI * 2); ctx.clip();
-  for (let i = 0; i < 90; i++) {
-    const a = rng() * Math.PI * 2;
-    ctx.strokeStyle = variant === 'sibling' ? `rgba(60,60,74,${0.15 + rng() * 0.25})` : `rgba(220,230,230,${0.08 + rng() * 0.18})`;
-    ctx.lineWidth = 1 + rng() * 1.5;
-    ctx.beginPath(); ctx.moveTo(S / 2 + Math.cos(a) * irisR * 0.3, S / 2 + Math.sin(a) * irisR * 0.3);
-    ctx.lineTo(S / 2 + Math.cos(a) * irisR, S / 2 + Math.sin(a) * irisR); ctx.stroke();
-  }
+  for (let i = 0; i < 110; i++) { const a = rng() * Math.PI * 2; ctx.strokeStyle = `rgba(230,234,232,${0.06 + rng() * 0.16})`; ctx.lineWidth = 1 + rng() * 1.6; ctx.beginPath(); ctx.moveTo(S / 2 + Math.cos(a) * irisR * 0.28, S / 2 + Math.sin(a) * irisR * 0.28); ctx.lineTo(S / 2 + Math.cos(a) * irisR, S / 2 + Math.sin(a) * irisR); ctx.stroke(); }
   ctx.restore();
-  // limbal ring
-  ctx.strokeStyle = 'rgba(8,10,12,0.9)'; ctx.lineWidth = 10; ctx.beginPath(); ctx.arc(S / 2, S / 2, irisR, 0, Math.PI * 2); ctx.stroke();
-  // tiny pinpoint pupil (unfocused, dead stare)
-  const pr = variant === 'shadow' ? irisR * 0.18 : irisR * (variant === 'sibling' ? 0.42 : 0.3);
-  ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(S / 2, S / 2, pr, 0, Math.PI * 2); ctx.fill();
-  // cloudy cataract film
-  ctx.fillStyle = 'rgba(220,225,215,0.14)'; ctx.beginPath(); ctx.arc(S / 2 - 20, S / 2 - 26, irisR * 0.55, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(10,10,12,0.92)'; ctx.lineWidth = 12; ctx.beginPath(); ctx.arc(S / 2, S / 2, irisR, 0, Math.PI * 2); ctx.stroke();
+  // tiny pinpoint pupil (ref 1)
+  ctx.fillStyle = '#030304'; ctx.beginPath(); ctx.arc(S / 2, S / 2, S * 0.052, 0, Math.PI * 2); ctx.fill();
+  // milky film & wet glint
+  ctx.fillStyle = 'rgba(230,232,226,0.22)'; ctx.beginPath(); ctx.arc(S / 2 - 16, S / 2 - 22, irisR * 0.55, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.55)'; ctx.beginPath(); ctx.ellipse(S * 0.36, S * 0.30, S * 0.05, S * 0.03, -0.5, 0, 6.28); ctx.fill();
   return { map: canvasTexture(c, { srgb: true }) };
 }
 
 // ================================================================== ENVIRONMENT
 function makeWallMaps(kind) {
-  const S = 512;
+  // Old Korean high-school wall: aged cream/grey paint above, dark painted dado below,
+  // hairline cracks, rain streaks, peeling plaster, mould creeping up from the baseboard.
+  // (No repeating doodles / circles — pure weathering.)
+  const S = 768;
   const cMap = makeCanvas(S), cBump = makeCanvas(S), cRough = makeCanvas(S);
   const P = {
-    corridor: { upper: [[0, [78, 86, 84]], [0.4, [122, 130, 118]], [0.7, [158, 162, 142]], [1, [182, 184, 164]]], lower: '#283f38', trim: '#1d2c28', seed: 201, wains: 0.72, tile: 0, peel: 0.6 },
-    classroom: { upper: [[0, [92, 94, 84]], [0.4, [140, 136, 116]], [0.75, [176, 168, 140]], [1, [198, 190, 160]]], lower: '#4a3a2a', trim: '#2c2118', seed: 207, wains: 0.74, tile: 0, peel: 0.55 },
-    artroom: { upper: [[0, [74, 84, 96]], [0.4, [116, 128, 138]], [0.75, [152, 162, 168]], [1, [176, 184, 186]]], lower: '#33414c', trim: '#222c34', seed: 211, wains: 0.7, tile: 0, peel: 0.5 },
-    science: { upper: [[0, [76, 90, 86]], [0.45, [122, 140, 132]], [0.8, [164, 178, 168]], [1, [192, 200, 190]]], lower: '#2f4038', trim: '#1e2a26', seed: 223, wains: 0.6, tile: 1, peel: 0.45 },
-    office: { upper: [[0, [96, 88, 76]], [0.4, [146, 134, 110]], [0.75, [182, 166, 134]], [1, [204, 188, 156]]], lower: '#3c3024', trim: '#261d15', seed: 227, wains: 0.78, tile: 0, peel: 0.78 },
-    bathroom: { upper: [[0, [104, 116, 112]], [0.4, [152, 164, 158]], [0.8, [192, 200, 194]], [1, [214, 220, 212]]], lower: '#5b7068', trim: '#37463f', seed: 229, wains: 0.0, tile: 1, peel: 0.3 },
-    lobby: { upper: [[0, [86, 90, 92]], [0.4, [132, 134, 128]], [0.75, [172, 168, 152]], [1, [196, 190, 170]]], lower: '#3a3f44', trim: '#25282c', seed: 233, wains: 0.7, tile: 0, peel: 0.6 },
-    basement: { upper: [[0, [36, 40, 44]], [0.4, [62, 68, 70]], [0.75, [88, 94, 92]], [1, [108, 112, 106]]], lower: '#2a2e2e', trim: '#1b1e1e', seed: 239, wains: 0, tile: 0, peel: 0.4 }
+    corridor: { upper: [[0, [86, 86, 76]], [0.35, [126, 122, 106]], [0.7, [160, 152, 130]], [1, [184, 174, 148]]], lower: [44, 62, 54], trim: [30, 42, 36], seed: 201, wains: 0.70, tile: 0, peel: 0.55, mould: 0.75 },
+    classroom: { upper: [[0, [92, 90, 78]], [0.35, [134, 128, 108]], [0.72, [170, 160, 132]], [1, [194, 182, 150]]], lower: [74, 58, 40], trim: [46, 36, 26], seed: 207, wains: 0.72, tile: 0, peel: 0.5, mould: 0.55 },
+    infirmary: { upper: [[0, [98, 104, 96]], [0.4, [142, 148, 136]], [0.75, [182, 186, 168]], [1, [206, 208, 188]]], lower: [66, 84, 76], trim: [40, 52, 48], seed: 213, wains: 0.70, tile: 0, peel: 0.42, mould: 0.45 },
+    science: { upper: [[0, [84, 94, 88]], [0.4, [128, 138, 128]], [0.78, [168, 176, 162]], [1, [194, 200, 186]]], lower: [46, 64, 58], trim: [30, 42, 38], seed: 223, wains: 0.56, tile: 1, peel: 0.42, mould: 0.5 },
+    library: { upper: [[0, [88, 80, 64]], [0.4, [130, 118, 94]], [0.75, [166, 148, 114]], [1, [190, 170, 132]]], lower: [58, 44, 30], trim: [36, 28, 20], seed: 221, wains: 0.74, tile: 0, peel: 0.55, mould: 0.6 },
+    music: { upper: [[0, [88, 82, 78]], [0.4, [132, 124, 114]], [0.75, [170, 160, 146]], [1, [194, 182, 164]]], lower: [56, 46, 44], trim: [36, 30, 28], seed: 219, wains: 0.70, tile: 0, peel: 0.5, mould: 0.5 },
+    broadcast: { upper: [[0, [72, 80, 82]], [0.4, [110, 120, 120]], [0.75, [146, 154, 150]], [1, [170, 176, 168]]], lower: [40, 48, 50], trim: [26, 32, 34], seed: 217, wains: 0.62, tile: 0, peel: 0.42, mould: 0.55 },
+    office: { upper: [[0, [92, 84, 72]], [0.4, [140, 128, 104]], [0.75, [178, 162, 128]], [1, [202, 186, 152]]], lower: [60, 48, 34], trim: [36, 28, 20], seed: 227, wains: 0.78, tile: 0, peel: 0.72, mould: 0.6 },
+    bathroom: { upper: [[0, [96, 106, 102]], [0.4, [146, 156, 150]], [0.8, [186, 194, 188]], [1, [208, 214, 206]]], lower: [90, 110, 102], trim: [56, 70, 64], seed: 229, wains: 0.0, tile: 1, peel: 0.3, mould: 0.7 },
+    lobby: { upper: [[0, [88, 88, 86]], [0.4, [134, 130, 120]], [0.75, [172, 164, 148]], [1, [196, 186, 166]]], lower: [58, 64, 66], trim: [38, 42, 44], seed: 233, wains: 0.68, tile: 0, peel: 0.55, mould: 0.55 },
+    stair: { upper: [[0, [78, 82, 78]], [0.4, [118, 122, 112]], [0.75, [152, 152, 136]], [1, [176, 174, 154]]], lower: [42, 56, 50], trim: [28, 38, 34], seed: 235, wains: 0.62, tile: 0, peel: 0.65, mould: 0.8 },
+    basement: { upper: [[0, [34, 38, 40]], [0.4, [58, 64, 64]], [0.75, [84, 88, 84]], [1, [104, 106, 98]]], lower: [38, 42, 40], trim: [24, 28, 26], seed: 239, wains: 0, tile: 0, peel: 0.35, mould: 0.9 }
   }[kind] || {};
   const rng = makeRng(P.seed);
-  const ctx = paintNoise(cMap, P.upper, { seed: P.seed, scale: 3.5, oct: 5, warp: 0.3 });
+  const ctx = paintNoise(cMap, P.upper, { seed: P.seed, scale: 2.6, oct: 5, warp: 0.35 });
   const wainsY = S * P.wains;
 
-  // wainscot (lower painted wall)
+  // ---- subtle vertical trowel / roller marks on the upper paint
+  for (let i = 0; i < 60; i++) {
+    const x = rng() * S, y = rng() * wainsY * 0.95, h = 30 + rng() * 140;
+    ctx.fillStyle = rng() < 0.5 ? `rgba(255,250,230,${0.015 + rng() * 0.03})` : `rgba(20,20,16,${0.02 + rng() * 0.03})`;
+    ctx.fillRect(x, y, 1 + rng() * 3, h);
+  }
+  // ceiling edge shadow / dirt band
+  {
+    const g = ctx.createLinearGradient(0, 0, 0, S * 0.16);
+    g.addColorStop(0, 'rgba(18,18,14,0.42)'); g.addColorStop(1, 'rgba(18,18,14,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, S, S * 0.16);
+  }
+
+  // ---- dado (lower painted wall) with roller texture & wear
   if (P.wains > 0) {
-    ctx.fillStyle = P.lower; ctx.globalAlpha = 0.88; ctx.fillRect(0, wainsY, S, S - wainsY); ctx.globalAlpha = 1;
-    for (let i = 0; i < 40; i++) { // paint wear on wainscot
+    const [lr, lg, lb] = P.lower;
+    ctx.fillStyle = `rgba(${lr},${lg},${lb},0.92)`; ctx.fillRect(0, wainsY, S, S - wainsY);
+    // paint mottling on dado
+    for (let i = 0; i < 90; i++) {
       const x = rng() * S, y = wainsY + rng() * (S - wainsY);
-      blob(ctx, x, y, 4 + rng() * 18, 2 + rng() * 8, `rgba(${20 + rng() * 30 | 0},${24 + rng() * 30 | 0},${24 + rng() * 26 | 0},${0.2 + rng() * 0.3})`, rng);
+      const k = 0.65 + rng() * 0.6;
+      blob(ctx, x, y, 8 + rng() * 26, 5 + rng() * 14, `rgba(${Math.round(lr * k)},${Math.round(lg * k)},${Math.round(lb * k)},${0.10 + rng() * 0.16})`, rng, 14);
     }
-    ctx.fillStyle = P.trim; ctx.fillRect(0, wainsY - 6, S, 10); // chair rail
-    ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(0, S - 22, S, 22); // baseboard shadow
+    // scuffs from shoes & chairs along the bottom
+    for (let i = 0; i < 26; i++) {
+      const x = rng() * S, y = S - 12 - rng() * 64;
+      ctx.strokeStyle = `rgba(16,16,14,${0.12 + rng() * 0.22})`; ctx.lineWidth = 1 + rng() * 2.4; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + (rng() - 0.5) * 44, y + (rng() - 0.5) * 8); ctx.stroke();
+    }
+    // chair rail (two-tone painted wooden rail with highlight & grime)
+    const [tr, tg, tb] = P.trim;
+    const rg = ctx.createLinearGradient(0, wainsY - 9, 0, wainsY + 6);
+    rg.addColorStop(0, `rgba(${Math.min(255, tr + 42)},${Math.min(255, tg + 42)},${Math.min(255, tb + 40)},0.98)`);
+    rg.addColorStop(0.45, `rgba(${tr},${tg},${tb},0.98)`);
+    rg.addColorStop(1, `rgba(${Math.round(tr * 0.5)},${Math.round(tg * 0.5)},${Math.round(tb * 0.5)},0.98)`);
+    ctx.fillStyle = rg; ctx.fillRect(0, wainsY - 9, S, 15);
+    ctx.fillStyle = 'rgba(0,0,0,0.22)'; ctx.fillRect(0, wainsY + 6, S, 4);
+    // baseboard
+    const bg2 = ctx.createLinearGradient(0, S - 26, 0, S);
+    bg2.addColorStop(0, `rgba(${tr + 10},${tg + 10},${tb + 10},1)`); bg2.addColorStop(1, `rgba(${Math.round(tr * 0.45)},${Math.round(tg * 0.45)},${Math.round(tb * 0.45)},1)`);
+    ctx.fillStyle = bg2; ctx.fillRect(0, S - 26, S, 26);
+    ctx.fillStyle = 'rgba(0,0,0,0.4)'; ctx.fillRect(0, S - 29, S, 3);
   }
 
-  // tiles (science / bathroom)
+  // ---- tiles (science / bathroom) : grid drawn over the upper wall only
   if (P.tile) {
-    ctx.strokeStyle = 'rgba(28,34,32,0.55)'; ctx.lineWidth = 2;
+    const tileTop = wainsY > 0 ? wainsY : 0;
+    ctx.strokeStyle = 'rgba(26,30,28,0.5)'; ctx.lineWidth = 2;
     const step = S / 8;
-    for (let i = 0; i <= 8; i++) { ctx.beginPath(); ctx.moveTo(i * step, 0); ctx.lineTo(i * step, S); ctx.stroke(); ctx.beginPath(); ctx.moveTo(0, i * step); ctx.lineTo(S, i * step); ctx.stroke(); }
-    for (let i = 0; i < 14; i++) { // grime in grout
-      const x = rng() * S, y = rng() * S;
-      blob(ctx, x, y, 10 + rng() * 34, 10 + rng() * 34, `rgba(40,46,38,${0.12 + rng() * 0.25})`, rng);
+    for (let i = 0; i <= 8; i++) { ctx.beginPath(); ctx.moveTo(i * step, tileTop); ctx.lineTo(i * step, S); ctx.stroke(); }
+    for (let j = Math.ceil(tileTop / step); j <= 8; j++) { ctx.beginPath(); ctx.moveTo(0, j * step); ctx.lineTo(S, j * step); ctx.stroke(); }
+    for (let i = 0; i < 16; i++) { // mildew in the grout
+      const cx2 = Math.floor(rng() * 8) * step, cy2 = tileTop + Math.floor(rng() * 8) * step;
+      blob(ctx, cx2, cy2, 14 + rng() * 26, 10 + rng() * 20, `rgba(30,40,32,${0.1 + rng() * 0.2})`, rng, 10);
     }
   }
 
-  // peeling paint patches revealing plaster
-  const nPeel = Math.floor(4 + P.peel * 14);
+  // ---- peeling paint patches: ragged, layered flakes (no outlined ovals)
+  const nPeel = Math.floor(3 + P.peel * 9);
   for (let i = 0; i < nPeel; i++) {
-    const x = rng() * S, y = rng() * S * 0.8, rx = 12 + rng() * 46, ry = 8 + rng() * 30;
-    blob(ctx, x, y, rx, ry, `rgba(${rng() < 0.5 ? '128,124,114' : '64,66,64'},${0.35 + rng() * 0.35})`, rng, 9);
-    ctx.strokeStyle = 'rgba(30,30,28,0.45)'; ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.ellipse(x, y, rx * 0.9, ry * 0.9, 0, 0, Math.PI * 2); ctx.stroke();
+    const x = rng() * S, y = rng() * S * 0.78, rx = 12 + rng() * 34, ry = 7 + rng() * 22;
+    // soft drop shadow under the lifted edge
+    blob(ctx, x + 2, y + 3, rx * 1.08, ry * 1.08, 'rgba(12,12,10,0.32)', rng, 16);
+    // exposed plaster
+    const plaster = 132 + Math.floor(rng() * 26);
+    blob(ctx, x, y, rx, ry, `rgba(${plaster},${plaster - 4},${plaster - 16},${0.55 + rng() * 0.25})`, rng, 16);
+    // ragged darker paint edge patches stacked on one side
+    for (let k = 0; k < 4; k++) {
+      blob(ctx, x + (rng() - 0.5) * rx * 1.2, y + (rng() - 0.5) * ry * 1.2, rx * (0.28 + rng() * 0.3), ry * (0.3 + rng() * 0.35), `rgba(${60 + rng() * 30 | 0},${58 + rng() * 28 | 0},${48 + rng() * 22 | 0},${0.28 + rng() * 0.3})`, rng, 11);
+    }
   }
 
-  // cracks from ceiling & corners
-  for (let i = 0; i < 5 + (kind === 'basement' ? 6 : 0); i++) {
-    const x = rng() * S, y = rng() * S * 0.3;
-    crack(ctx, x, y, 60 + rng() * 150, Math.PI / 2 + (rng() - 0.5) * 0.9, 'rgba(18,18,20,0.65)', 1.6 + rng() * 1.4, rng, 0.6);
+  // ---- hairline cracks (kept thin & irregular; no circular marks)
+  for (let i = 0; i < 4 + (kind === 'basement' ? 6 : 0); i++) {
+    const x = rng() * S, y = rng() * S * 0.25;
+    crack(ctx, x, y, 70 + rng() * 170, Math.PI / 2 + (rng() - 0.5) * 0.7, 'rgba(20,20,22,0.55)', 1 + rng() * 1.1, rng, 0.55);
   }
-  // water streaks from top
-  for (let i = 0; i < 12; i++) {
-    const x = rng() * S, len = 40 + rng() * 160, w = 3 + rng() * 16;
+  // ---- rain / leak streaks running down from the top and from the rail
+  for (let i = 0; i < 9; i++) {
+    const x = rng() * S, len = 70 + rng() * 230, w = 4 + rng() * 16;
     const g = ctx.createLinearGradient(x, 0, x, len);
-    g.addColorStop(0, `rgba(22,26,24,${0.35 + rng() * 0.3})`); g.addColorStop(1, 'rgba(22,26,24,0)');
+    g.addColorStop(0, `rgba(26,28,22,${0.3 + rng() * 0.26})`); g.addColorStop(0.6, `rgba(26,28,22,${0.12 + rng() * 0.12})`); g.addColorStop(1, 'rgba(26,28,22,0)');
     ctx.fillStyle = g; ctx.fillRect(x - w / 2, 0, w, len);
-  }
-  // grime & scuffs near the floor
-  for (let i = 0; i < 36; i++) {
-    const x = rng() * S, y = S - rng() * 70;
-    blob(ctx, x, y, 6 + rng() * 22, 3 + rng() * 9, `rgba(18,18,16,${0.15 + rng() * 0.3})`, rng, 7);
-  }
-  // tiny children's handprints / smudges (subtle horror detail)
-  for (let i = 0; i < 3; i++) {
-    const hx = rng() * S, hy = S * (0.55 + rng() * 0.3);
-    ctx.fillStyle = `rgba(40,22,24,${0.22 + rng() * 0.15})`;
-    ctx.beginPath(); ctx.ellipse(hx, hy, 9, 11, rng(), 0, Math.PI * 2); ctx.fill();
-    for (let f = 0; f < 5; f++) { ctx.beginPath(); ctx.ellipse(hx - 10 + f * 5, hy - 14, 2.3, 7, f * 0.12 - 0.24, 0, Math.PI * 2); ctx.fill(); }
+    // wavy edge
+    ctx.fillStyle = `rgba(210,200,170,0.05)`; ctx.fillRect(x + w / 2, 0, 1.5, len * 0.7);
   }
 
-  // bump / roughness
-  const b = paintGray(cBump, P.seed + 3, 8, 128, 40, 4);
-  for (let i = 0; i < nPeel; i++) blob(b, rng() * S, rng() * S * 0.8, 14 + rng() * 20, 8 + rng() * 14, 'rgba(40,40,40,0.5)', rng, 8);
-  for (let i = 0; i < 26; i++) b.fillStyle = `rgba(20,20,20,${0.1 + rng() * 0.2})`, b.beginPath(), b.arc(rng() * S, rng() * S, 0.7 + rng() * 1.5, 0, Math.PI * 2), b.fill();
-  const r = paintGray(cRough, P.seed + 5, 5, 205, 28, 4);
-  for (let i = 0; i < 14; i++) { // damp glossy patches
-    const g = r.createRadialGradient(rng() * S, rng() * S, 0, 0, 0, 0);
-    void g;
+  // ---- mould gradient creeping up from the bottom corners + under rail
+  const nMould = Math.floor(10 * (P.mould || 0.5));
+  for (let i = 0; i < nMould; i++) {
+    const x = rng() * S, y = S - rng() * 90;
+    const rr = 26 + rng() * 60;
+    const g = ctx.createRadialGradient(x, y, 2, x, y, rr);
+    g.addColorStop(0, `rgba(18,26,20,${0.32 + rng() * 0.24})`); g.addColorStop(0.55, 'rgba(22,30,22,0.16)'); g.addColorStop(1, 'rgba(22,30,22,0)');
+    ctx.fillStyle = g; ctx.fillRect(x - rr, y - rr, rr * 2, rr * 2);
   }
-  r.fillStyle = 'rgba(60,60,60,0.35)';
-  for (let i = 0; i < 12; i++) r.fillRect(rng() * S, 0, 4 + rng() * 18, 60 + rng() * 200);
+  // damp band under the rail
+  if (P.wains > 0) {
+    const g = ctx.createLinearGradient(0, wainsY + 8, 0, wainsY + 80);
+    g.addColorStop(0, 'rgba(20,26,20,0.25)'); g.addColorStop(1, 'rgba(20,26,20,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, wainsY + 8, S, 72);
+  }
+
+  // ---- bump: plaster/paint texture + raised flake edges + cracks
+  const b = paintGray(cBump, P.seed + 3, 7, 132, 30, 4);
+  for (let i = 0; i < nPeel; i++) {
+    blob(b, rng() * S, rng() * S * 0.78, 12 + rng() * 20, 7 + rng() * 12, 'rgba(52,52,52,0.55)', rng, 12);
+  }
+  for (let i = 0; i < 5; i++) crack(b, rng() * S, rng() * S * 0.3, 80 + rng() * 140, Math.PI / 2 + (rng() - 0.5) * 0.7, 'rgba(30,30,30,0.8)', 1.6, rng, 0.5);
+  b.fillStyle = 'rgba(0,0,0,0.35)'; b.fillRect(0, wainsY - 9, S, 15); b.fillRect(0, S - 26, S, 26);
+
+  // ---- roughness: paint semi-matte; damp streaks & mould glossier; plaster rougher
+  const r = paintGray(cRough, P.seed + 5, 4, 190, 30, 4);
+  for (let i = 0; i < 12; i++) {
+    const x = rng() * S, w = 5 + rng() * 20, len = 90 + rng() * 260;
+    const g = r.createLinearGradient(x, 0, x, len);
+    g.addColorStop(0, 'rgba(70,70,70,0.5)'); g.addColorStop(1, 'rgba(70,70,70,0)');
+    r.fillStyle = g; r.fillRect(x, 0, w, len);
+  }
+  if (P.wains > 0) { r.fillStyle = 'rgba(90,90,90,0.35)'; r.fillRect(0, wainsY, S, S - wainsY); }
 
   return {
     map: canvasTexture(cMap, { srgb: true, repeat: [1, 1] }),
@@ -984,42 +1094,196 @@ function makeBloodDecal() {
   return canvasTexture(c, { srgb: true });
 }
 
+// Wax-crayon drawing helper: grainy strokes with uneven pressure, paper tooth, overlapping passes.
+export function crayonStroke(ctx, pts, color, width, rng, passes = 2) {
+  const [r, g, b] = color;
+  for (let pass = 0; pass < passes; pass++) {
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [x1, y1] = pts[i], [x2, y2] = pts[i + 1];
+      const segs = Math.max(2, Math.floor(Math.hypot(x2 - x1, y2 - y1) / 3));
+      for (let k = 0; k < segs; k++) {
+        const t = k / segs;
+        const x = x1 + (x2 - x1) * t + (rng() - 0.5) * 2.2;
+        const y = y1 + (y2 - y1) * t + (rng() - 0.5) * 2.2;
+        const pressure = 0.35 + rng() * 0.65;
+        const w = width * (0.6 + rng() * 0.7) * (pass ? 0.8 : 1);
+        // wax grain: many tiny speckles instead of a solid line
+        for (let d = 0; d < 5; d++) {
+          const ox = (rng() - 0.5) * w, oy = (rng() - 0.5) * w;
+          ctx.fillStyle = `rgba(${r},${g},${b},${0.12 + pressure * 0.34})`;
+          ctx.beginPath(); ctx.arc(x + ox, y + oy, 0.7 + rng() * (w * 0.36), 0, Math.PI * 2); ctx.fill();
+        }
+      }
+    }
+  }
+}
+export function crayonFill(ctx, x0, y0, x1, y1, color, rng, density = 1) {
+  const [r, g, b] = color;
+  const n = Math.floor((x1 - x0) * (y1 - y0) / 18 * density);
+  for (let i = 0; i < n; i++) {
+    const x = x0 + rng() * (x1 - x0), y = y0 + rng() * (y1 - y0);
+    // scribble bias: diagonal strokes
+    const len = 3 + rng() * 9;
+    ctx.strokeStyle = `rgba(${r},${g},${b},${0.1 + rng() * 0.3})`;
+    ctx.lineWidth = 1 + rng() * 3.2; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + len * 0.7, y - len * 0.5 + (rng() - 0.5) * 3); ctx.stroke();
+  }
+}
+export function paperFoldTexture(ctx, W, H, rng) {
+  // folded paper: crease lines with light highlight & dark shadow, worn edges, tape marks
+  const creases = [[W * 0.5, 0, W * 0.5 + (rng() - 0.5) * 14, H], [0, H * 0.48, W, H * 0.48 + (rng() - 0.5) * 12]];
+  for (const [x1, y1, x2, y2] of creases) {
+    ctx.strokeStyle = 'rgba(255,252,240,0.55)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x1 - 1, y1); ctx.lineTo(x2 - 1, y2); ctx.stroke();
+    ctx.strokeStyle = 'rgba(40,34,24,0.26)'; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.moveTo(x1 + 1.5, y1); ctx.lineTo(x2 + 1.5, y2); ctx.stroke();
+  }
+  // yellowed edges & water stain
+  const g = ctx.createRadialGradient(W * 0.5, H * 0.5, Math.min(W, H) * 0.3, W * 0.5, H * 0.5, Math.max(W, H) * 0.68);
+  g.addColorStop(0, 'rgba(120,96,50,0)'); g.addColorStop(1, 'rgba(120,96,50,0.32)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // tape strips at top corners
+  for (const tx of [W * 0.12, W * 0.88]) {
+    ctx.save(); ctx.translate(tx, 10); ctx.rotate((rng() - 0.5) * 0.3);
+    ctx.fillStyle = 'rgba(210,196,150,0.55)'; ctx.fillRect(-26, -9, 52, 18);
+    ctx.fillStyle = 'rgba(120,100,60,0.25)'; ctx.fillRect(-26, 5, 52, 4);
+    ctx.restore();
+  }
+  // paper tooth noise
+  for (let i = 0; i < 2600; i++) {
+    ctx.fillStyle = `rgba(${rng() < 0.5 ? '255,250,235' : '60,50,36'},${0.03 + rng() * 0.05})`;
+    ctx.fillRect(rng() * W, rng() * H, 1.5, 1.5);
+  }
+}
+// A child's wax-crayon drawing with one figure whose eyes are violently blacked out.
+export function makeCrayonDrawing({ seed = 1, w = 512, h = 640, title = '', figures = 2, blackEyes = true, note = '' } = {}) {
+  const c = makeCanvas(w, h);
+  const ctx = c.getContext('2d');
+  const rng = makeRng(seed);
+  // parchment / drawing paper
+  ctx.fillStyle = '#d9cfb4'; ctx.fillRect(0, 0, w, h);
+  paintNoise(c, [[0, [196, 184, 154]], [0.5, [218, 207, 180]], [1, [232, 222, 196]]], { seed: seed + 11, scale: 3, oct: 4, alpha: 0.55 });
+  paperFoldTexture(ctx, w, h, rng);
+  const W = w, H = h;
+  const yellow = [212, 176, 52], blue = [74, 108, 160], red = [176, 72, 66], green = [92, 132, 84], brown = [122, 86, 56], black = [24, 22, 24], grey = [110, 110, 112];
+  // sun (crayon spiral sun with rays)
+  {
+    const sx = W * 0.18, sy = H * 0.16, r = W * 0.07;
+    const ring = []; for (let i = 0; i <= 26; i++) { const a = i / 26 * Math.PI * 2 * 1.6; const rr = r * (0.55 + 0.45 * i / 26); ring.push([sx + Math.cos(a) * rr, sy + Math.sin(a) * rr]); }
+    crayonStroke(ctx, ring, yellow, 12, rng, 2);
+    for (let i = 0; i < 9; i++) { const a = i / 9 * Math.PI * 2; crayonStroke(ctx, [[sx + Math.cos(a) * r * 1.2, sy + Math.sin(a) * r * 1.2], [sx + Math.cos(a) * r * 1.8, sy + Math.sin(a) * r * 1.8]], yellow, 9, rng, 1); }
+  }
+  // school building across the top
+  {
+    const bx = W * 0.34, by = H * 0.22, bw = W * 0.5, bh = H * 0.2;
+    const rect = [[bx, by], [bx + bw, by], [bx + bw, by + bh], [bx, by + bh], [bx, by]];
+    crayonStroke(ctx, rect, brown, 11, rng, 2);
+    crayonFill(ctx, bx + 10, by + 10, bx + bw - 10, by + bh - 10, [150, 130, 96], rng, 0.45);
+    // windows
+    for (let i = 0; i < 4; i++) { const wx = bx + 18 + i * (bw - 36) / 4; crayonStroke(ctx, [[wx, by + 22], [wx + 34, by + 22], [wx + 34, by + 52], [wx, by + 52], [wx, by + 22]], blue, 7, rng, 1); }
+    // roof triangle
+    crayonStroke(ctx, [[bx - 14, by], [bx + bw / 2, by - bh * 0.55], [bx + bw + 14, by]], red, 10, rng, 2);
+  }
+  // ground line
+  crayonStroke(ctx, [[40, H * 0.82], [W - 40, H * 0.82 + 8]], green, 14, rng, 2);
+  crayonFill(ctx, 60, H * 0.83, W - 60, H - 50, [120, 148, 96], rng, 0.5);
+  // figures
+  const positions = figures === 1
+    ? [[W * 0.55, H * 0.56, 1.0]]
+    : figures === 2
+      ? [[W * 0.36, H * 0.52, 1.15], [W * 0.66, H * 0.58, 0.82]]
+      : [[W * 0.28, H * 0.5, 1.05], [W * 0.52, H * 0.54, 0.95], [W * 0.74, H * 0.6, 0.78]];
+  positions.forEach(([fx, fy, s], idx) => {
+    const headR = 40 * s;
+    // body coat
+    const coatCol = idx === positions.length - 1 ? yellow : (idx === 0 ? blue : red);
+    const body = [[fx - 34 * s, fy + 140 * s], [fx - 26 * s, fy + headR * 1.1], [fx + 26 * s, fy + headR * 1.1], [fx + 36 * s, fy + 140 * s], [fx - 34 * s, fy + 140 * s]];
+    crayonStroke(ctx, body, coatCol, 12 * s, rng, 2);
+    crayonFill(ctx, fx - 28 * s, fy + headR * 1.2, fx + 28 * s, fy + 132 * s, coatCol, rng, 1.2);
+    // head circle (rough, multiple passes)
+    const headPts = []; for (let i = 0; i <= 30; i++) { const a = i / 30 * Math.PI * 2; const rr = headR * (0.9 + rng() * 0.16); headPts.push([fx + Math.cos(a) * rr, fy + Math.sin(a) * rr]); }
+    crayonStroke(ctx, headPts, black, 9 * s, rng, 2);
+    // arms & legs
+    crayonStroke(ctx, [[fx - 26 * s, fy + headR * 1.6], [fx - 66 * s, fy + headR * 1.9], [fx - 72 * s, fy + headR * 2.6]], coatCol, 11 * s, rng, 2);
+    if (idx < positions.length - 1) {
+      // holding hands with next figure
+      const nx = positions[idx + 1][0], ny = positions[idx + 1][1];
+      crayonStroke(ctx, [[fx + 26 * s, fy + headR * 1.6], [(fx + nx) / 2, (fy + ny) / 2 + headR * 2.1], [nx - 24 * positions[idx + 1][2], ny + headR * 2.0]], brown, 9 * s, rng, 2);
+    } else {
+      crayonStroke(ctx, [[fx + 26 * s, fy + headR * 1.6], [fx + 70 * s, fy + headR * 1.8]], coatCol, 11 * s, rng, 2);
+    }
+    crayonStroke(ctx, [[fx - 14 * s, fy + 140 * s], [fx - 22 * s, fy + 190 * s]], black, 9 * s, rng, 1);
+    crayonStroke(ctx, [[fx + 14 * s, fy + 140 * s], [fx + 24 * s, fy + 190 * s]], black, 9 * s, rng, 1);
+    // hair scribble
+    for (let i = 0; i < 14; i++) { const a = Math.PI + rng() * Math.PI; const r0 = headR * 0.55, r1 = headR * 1.05; crayonStroke(ctx, [[fx + Math.cos(a) * r0, fy + Math.sin(a) * r0], [fx + Math.cos(a) * r1, fy + Math.sin(a) * r1]], black, 6 * s, rng, 1); }
+    // mouth
+    crayonStroke(ctx, [[fx - 12 * s, fy + headR * 0.5], [fx, fy + headR * 0.62], [fx + 12 * s, fy + headR * 0.5]], black, 5 * s, rng, 1);
+    // eyes
+    if (blackEyes && idx === positions.length - 1) {
+      // the small child's eyes — violently scribbled over in black wax, pressed hard into the paper
+      const ey = fy - headR * 0.08;
+      for (const sx of [-1, 1]) {
+        const ex = fx + sx * headR * 0.34;
+        const patch = [[ex - 14 * s, ey - 9 * s], [ex + 13 * s, ey - 10 * s], [ex + 15 * s, ey + 9 * s], [ex - 13 * s, ey + 10 * s], [ex - 14 * s, ey - 9 * s]];
+        for (let k = 0; k < 6; k++) crayonStroke(ctx, patch.map(([px, py]) => [px + (rng() - 0.5) * 8, py + (rng() - 0.5) * 8]), black, 16 * s, rng, 2);
+        // heavy pressed core
+        for (let k = 0; k < 22; k++) {
+          ctx.fillStyle = `rgba(16,14,16,${0.35 + rng() * 0.4})`;
+          ctx.beginPath(); ctx.ellipse(ex + (rng() - 0.5) * 12 * s, ey + (rng() - 0.5) * 10 * s, (3 + rng() * 4) * s, (2 + rng() * 3) * s, rng() * 3, 0, 6.28); ctx.fill();
+        }
+        // scratch-out lines beyond the eye
+        for (let k = 0; k < 4; k++) crayonStroke(ctx, [[ex - 16 * s, ey - 12 * s + k * 6 * s], [ex + 16 * s, ey - 6 * s + k * 5 * s]], black, 7 * s, rng, 1);
+      }
+    } else {
+      // normal dot eyes (tiny pressed circle)
+      for (const sx of [-1, 1]) {
+        const ex = fx + sx * headR * 0.32, ey = fy - headR * 0.08;
+        for (let k = 0; k < 10; k++) { ctx.fillStyle = `rgba(26,24,26,${0.4 + rng() * 0.4})`; ctx.beginPath(); ctx.arc(ex + (rng() - 0.5) * 6, ey + (rng() - 0.5) * 6, 2 + rng() * 2.4, 0, 6.28); ctx.fill(); }
+      }
+    }
+  });
+  // title + note text in shaky child's handwriting (serif/scribble)
+  ctx.save();
+  ctx.translate(W * 0.5, H * 0.93); ctx.rotate((rng() - 0.5) * 0.04);
+  ctx.fillStyle = 'rgba(42,34,28,0.82)';
+  ctx.font = `bold ${Math.round(H * 0.058)}px "Nanum Pen Script","Batang","Nanum Myeongjo","Malgun Gothic",serif`;
+  ctx.textAlign = 'center';
+  ctx.fillText(title || '우리 반', 0, 0);
+  ctx.restore();
+  if (note) {
+    ctx.save(); ctx.translate(W * 0.5, H * 0.975); ctx.rotate((rng() - 0.5) * 0.03);
+    ctx.fillStyle = 'rgba(120,40,40,0.7)';
+    ctx.font = `bold ${Math.round(H * 0.04)}px "Nanum Pen Script","Batang",serif`; ctx.textAlign = 'center';
+    ctx.fillText(note, 0, 0); ctx.restore();
+  }
+  // wax crumbs / smudges on the paper
+  for (let i = 0; i < 90; i++) {
+    ctx.fillStyle = `rgba(40,36,30,${0.04 + rng() * 0.08})`;
+    ctx.beginPath(); ctx.arc(rng() * W, rng() * H, 0.8 + rng() * 3, 0, 6.28); ctx.fill();
+  }
+  const t = canvasTexture(c, { srgb: true });
+  return t;
+}
 function makeChalkDoodle() {
+  // Legacy single decal: wall of a child's black-eyed wax-crayon drawings (basement).
   const W = 1024, H = 512;
   const c = makeCanvas(W, H);
   const ctx = c.getContext('2d');
-  const rng = makeRng(1601);
   ctx.clearRect(0, 0, W, H);
-  // crayon / chalk child drawings on basement wall
-  const crayon = ['#d8c95a', '#c86a6a', '#7aa0c8', '#d8d4c8'];
-  // sun
-  ctx.strokeStyle = crayon[0]; ctx.lineWidth = 7; ctx.beginPath(); ctx.arc(110, 100, 42, 0, 6.28); ctx.stroke();
-  for (let i = 0; i < 10; i++) { const a = i / 10 * 6.28; ctx.beginPath(); ctx.moveTo(110 + Math.cos(a) * 54, 100 + Math.sin(a) * 54); ctx.lineTo(110 + Math.cos(a) * 82, 100 + Math.sin(a) * 82); ctx.stroke(); }
-  // house / school
-  ctx.strokeStyle = crayon[1]; ctx.lineWidth = 6; ctx.strokeRect(220, 170, 190, 150); ctx.beginPath(); ctx.moveTo(205, 170); ctx.lineTo(315, 90); ctx.lineTo(425, 170); ctx.stroke();
-  ctx.strokeRect(295, 240, 40, 80);
-  // two stick figures holding hands
-  const person = (x, y, s, col) => {
-    ctx.strokeStyle = col; ctx.lineWidth = 6 * s;
-    ctx.beginPath(); ctx.arc(x, y, 20 * s, 0, 6.28); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(x, y + 20 * s); ctx.lineTo(x, y + 76 * s); ctx.moveTo(x - 30 * s, y + 40 * s); ctx.lineTo(x + 30 * s, y + 40 * s); ctx.moveTo(x, y + 76 * s); ctx.lineTo(x - 22 * s, y + 120 * s); ctx.moveTo(x, y + 76 * s); ctx.lineTo(x + 22 * s, y + 120 * s); ctx.stroke();
-  };
-  person(680, 170, 1.25, crayon[2]);
-  person(790, 260, 0.8, crayon[3]);
-  // long-haired woman with red eyes
-  ctx.fillStyle = 'rgba(14,12,16,0.85)'; ctx.beginPath(); ctx.ellipse(860, 300, 32, 62, 0, 0, 6.28); ctx.fill();
-  ctx.strokeStyle = '#c86a6a'; ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(852, 292, 4, 0, 6.28); ctx.stroke(); ctx.beginPath(); ctx.arc(868, 292, 4, 0, 6.28); ctx.stroke();
-  // korean crayon text
-  ctx.fillStyle = 'rgba(220,210,190,0.78)'; ctx.font = 'bold 54px "Nanum Pen Script","Apple SD Gothic Neo","Malgun Gothic",sans-serif';
-  ctx.fillText('오빠, 나 여기 있어', 300, 440);
-  ctx.font = 'bold 40px "Nanum Pen Script","Apple SD Gothic Neo","Malgun Gothic",sans-serif';
-  ctx.fillStyle = 'rgba(210,110,110,0.75)'; ctx.fillText('혼자 두고 가지 마…', 560, 490);
-  // tiny handprints
-  ctx.fillStyle = 'rgba(96,14,16,0.55)';
-  for (let i = 0; i < 5; i++) { const hx = 80 + i * 46, hy = 300 + (i % 2) * 40; ctx.beginPath(); ctx.ellipse(hx, hy, 11, 13, 0, 0, 6.28); ctx.fill(); for (let f = 0; f < 5; f++) { ctx.beginPath(); ctx.ellipse(hx - 12 + f * 6, hy - 16, 2.8, 8, f * 0.1 - 0.2, 0, 6.28); ctx.fill(); } }
-  return canvasTexture(c, { srgb: true });
+  const rng = makeRng(1601);
+  // three taped sheets
+  const sheets = [
+    { x: 40, y: 40, w: 280, h: 360, seed: 1611, figures: 2, title: '학교', note: '오빠랑 나' },
+    { x: 372, y: 70, w: 280, h: 360, seed: 1621, figures: 1, title: '혼자 있는 방', note: '형...' },
+    { x: 704, y: 40, w: 280, h: 360, seed: 1631, figures: 3, title: '가족', note: '나 빼고' }
+  ];
+  for (const sh of sheets) {
+    ctx.save(); ctx.translate(sh.x + sh.w / 2, sh.y + sh.h / 2); ctx.rotate((rng() - 0.5) * 0.06);
+    ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(-sh.w / 2 + 5, -sh.h / 2 + 7, sh.w, sh.h);
+    ctx.drawImage(makeCrayonDrawing({ seed: sh.seed, w: sh.w, h: sh.h, title: sh.title, figures: sh.figures, note: sh.note }).image, -sh.w / 2, -sh.h / 2);
+    ctx.restore();
+  }
+  const t = canvasTexture(c, { srgb: true });
+  return t;
 }
-
 function makeWindowTexture() {
   const S = 256;
   const c = makeCanvas(S);

@@ -1,75 +1,53 @@
-# 어둠의 학교 (Night School Horror)
+# 《없는 아이》 — THE MISSING CHILD (v2.0.0)
 
-**라이브: https://night-school-horror.onrender.com** (Render Free · Neon Postgres 무료 · 첫 접속 시 20~40초 콜드 스타트)
+경기도 오산시 **세마고등학교**를 배경으로 한 1인칭 3D 학교 공포 게임.
+5살 동생을 찾아 밤의 학교에 들어간 형의 이야기를 **PART 1 도입부 컷신 → PART 2 학교 탐험 → PART 3 결말 컷신**의 3파트로 담았습니다.
 
-3D 1인칭 학교 공포 게임. 밤의 학교에 사라진 세 살 동생의 흔적을 쫓아
-**정문 로비 → 1층 복도 → 1학년 교실 → 미술실 → 과학실 → 교무실 → 화장실 → 지하실(폐쇄구역)** 을 탐험하며
-단서 7개와 열쇠 6개를 모아 잠긴 문을 열고, 마지막에 동생 귀신과 마주한 뒤 반전 엔딩을 맞는다.
+- 라이브: https://night-school-horror.onrender.com
+- 스택: Node.js + Express, Three.js r169(로컬 번들, CDN 없음), Neon Postgres, Render Free
+- 공유 규칙: `public/js/worldData.js` 하나를 서버와 클라이언트가 함께 사용(권위 검증)
 
-- **스택**: Node.js + Express, Three.js r169(로컬 번들, CDN 없음), Neon Postgres, Render Free
-- **3D**: 외부 모델·이미지 없이 전부 절차적 생성 — PBR `CanvasTexture`(map/bumpMap/roughnessMap, 1024px 얼굴 피부),
-  해부학 비율 기반 귀신 5종(복도 긴 머리 귀신 · 교실 웃는 학생 귀신 · 목 꺾인 귀신 · 그림자 추적자 · 동생 귀신),
-  학교 8개 구역과 소품(사물함·책걸상·칠판·석고상·이젤·실험대·해골·사무실·세면대·거울·보일러·철창 등)
-- **연출**: 오프닝/엔딩 3D 시네마틱 컷신(카메라 무빙·레터박스·자막·번개/비·아침 햇살),
-  손전등 푸른 스포트라이트+볼류메트릭 콘, 안개, 형광등 점멸, 먼지, Web Audio 절차적 사운드(심장박동·발소리·문·속삭임·점프스케어, 음소거 지원)
-- **조작**: 데스크톱(WASD + 마우스 + Shift 달리기 + F 손전등 + E 상호작용) / 모바일(좌측 조이스틱 + 우측 드래그 시점 + 버튼)
-- **규칙/안티치트**: 원형 플레이어 반경 슬라이딩 충돌 + 서브스텝 + 속도 상한, 문 잠금은 물리(도어웨이 미개방)·
-  상태 플래그·서버 검증(위치 워커블·구역 접근성·거리·단서 순서·문 열림 순서) 3중 차단
+## 조작
+| 동작 | 데스크톱 | 모바일 |
+|---|---|---|
+| 이동 | `WASD` / 방향키 | 좌측 조이스틱 |
+| 시점 | 마우스(클릭 시 포인터 락) | 화면 드래그 |
+| 상호작용 | **3D 물체의 마커를 클릭** (또는 화면 중앙 마커에 `E`) | **마커를 직접 탭** |
+| 숨기 | 숨기 마커를 **0.5초 꾹 누르기**(진행 링) | 동일(꾹 누르기) |
+| 손전등 / 달리기 | `F` / `Shift` | 버튼 |
+| 단서 보관함 | `C` | 보관함 버튼 |
+| 음소거 | `M` | 버튼 |
 
-## 실행
+일괄 「조사하기」 버튼은 없습니다. 모든 상호작용은 화면에 비친 3D 물체의 마커를 직접 누르는 방식입니다.
 
+## 목표 안내
+상단 목표 카드가 **다음에 해야 할 일 + 구체적 힌트**를 항상 표시하고, `C` 단서 보관함에서 모은 단서·열쇠·퍼즐 현황·잠긴 방 4자리 암호 단서를 한눈에 볼 수 있습니다.
+
+## 콘텐츠 (12구역 · 5챕터 · 퍼즐 6 · 귀신 8 · 아이템 18)
+- **CH.1 아무도 없는 학교** — 1층 현관·복도(장난감·실내화·안내판·교실 열쇠), 1학년 교실(**귀신 1 선생님** 감시형 + **퍼즐 1** 책상 6개 키 순서), 교무실(찢어진 학생 기록·열쇠함)
+- **CH.2 이상한 아이** — 보건실(**귀신 2 침대 밑의 아이** 잠복형, **퍼즐 2** 약품장 `321`), 화장실(**귀신 3 거울 속 아이** 3단계 후 첫 추격전 · 0.5초 홀드 숨기)
+- **CH.3 기억을 모으는 학교** — 2층 복도(201/202/203 → 201/203/201 이상현상 · 쪽지), 과학실(**귀신 4 유리관 속 학생** 교란형, **퍼즐 3** 해→달→별), 도서관(**귀신 5 사서** 순찰·소리 추적, **퍼즐 4** 가장 낮은 책장 '시각')
+- **CH.4 들리는 목소리** — 3층 계단(겹치는 발소리·늘어나는 그림자), 음악실(**귀신 6 피아노 치는 아이** 소리형, **퍼즐 5** 피아노→종→오르골), 방송실(**귀신 7 안내 방송** 교란형 · 학생 명단 · 지하 창고 열쇠)
+- **CH.5 마지막 장소** — 지하 창고(눈이 검게 칠해진 동생 그림 11점, **퍼즐 6** 잠긴 방 `3331`), 잠긴 방(그림 뒷면 → 조명 소등 → “형.” → PART 3)
+- **PART 3 결말** — 복도 끝 **귀신 8 동생** → 추격·변형 → 기억 플래시백 4컷(“형은 나를 본 적이 없잖아.”) → 마지막 메시지 → 아침 거실(동생의 흔적은 없다) → 책상 위 그림 “형, 나 여기 있어.” → THE END
+
+## 안티치트 / 서버 권위 검증
+- 이동·문·계단·퍼즐·아이템·피날레·엔딩·리스폰은 전부 `applyAction()`으로 서버에서 재검증
+- 위치 검증: 워커블(원-사각형 충돌) · 현재 접근 가능 구역 · 잠긴 구역 차단 · `sync` 1회 25m 점프 제한 · 벽 내부 좌표 차단
+- 선행 조건: 열쇠/단서/퍼즐 순서 강제, 거리(TOO_FAR), 잘못된 퍼즐 입력은 해결되지 않음
+- 같은 규칙으로 클라이언트 충돌(`moveWithCollision`)도 동일하게 동작
+
+## Neon DB (프로덕션 public 스키마, 이 프로젝트 전용)
+- `horror_saves`(세이브/코드), `horror_clue_logs`(단서·열쇠 로그), `horror_endings`(엔딩 기록), `horror_action_logs`(차단된 액션 포함)
+
+## 실행 / 테스트
 ```bash
 npm install
-DATABASE_URL="postgresql://..." npm start     # http://localhost:4179
-npm test                                      # 단위/충돌/잠금/안티치트 + 격리 스키마 Neon DB 테스트
+npm start                      # PORT 기본 4179
+npm test                       # 136개 테스트 (규칙·충돌·BFS 완주·안티치트·Neon 격리 스키마)
+#   DB 테스트 포함: HORROR_NEON_DATABASE_URL=... DB_DRIVER=neon npm test  (격리 스키마 zz_horror_test_* 사용 후 삭제)
 ```
+E2E 스크립트: Playwright로 데스크톱(1280×720) · 모바일(390×844 터치) 완주(마커 직접 탭/클릭 + 0.5초 홀드 숨기, 79개 체크씩 ALL PASS).
 
-### 테스트용 환경 변수
-
-```bash
-HORROR_NEON_DATABASE_URL="postgresql://..." DB_DRIVER=neon npm test
-```
-
-- `DB_DRIVER=pg`(기본, Render) 또는 `DB_DRIVER=neon`(로컬 샌드박스·테스트: WebSocket 443)
-- `PG_SCHEMA`를 주면 해당 스키마에서만 동작(테스트는 임시 스키마 `zz_horror_test_*` 생성 후 삭제)
-- 테이블: `horror_saves`, `horror_clue_logs`, `horror_endings`, `horror_action_logs` (이 프로젝트 전용)
-
-## API
-
-| 메서드 | 경로 | 설명 |
-| --- | --- | --- |
-| GET | `/api/health` | 상태 + DB 연결 + 콘텐츠 메타 |
-| POST | `/api/session` | 새 세이브(토큰 32hex + 8자리 코드) |
-| GET | `/api/session/:token` | 세이브 복원 |
-| POST | `/api/session/:token/action` | `pickup` / `openDoor` / `sync` / `checkpoint` / `sibling` / `ending` / `opening` / `respawn` — 서버가 `public/js/worldData.js`의 동일 규칙으로 검증 |
-| GET | `/api/stats` | 세이브·단서 로그·엔딩·차단된 액션 집계 |
-
-## 구조
-
-```
-server.js                 Express 서버 + API
-lib/db.js                 Neon Postgres 스토어 (pg / @neondatabase/serverless)
-public/js/worldData.js    월드 정의 + 충돌/문/단서/규칙 (클라이언트·서버·테스트 공유)
-public/js/textures.js     절차적 PBR CanvasTexture (얼굴·눈·벽·바닥·사물함·칠판·그림일기 등)
-public/js/ghosts.js       귀신 5종 + 컷신용 인물 피규어
-public/js/school.js       학교 8개 구역 + 소품 + 조명/먼지/손전등 빔
-public/js/audio.js        Web Audio 절차적 공포 사운드
-public/js/cutscenes.js    오프닝/엔딩 3D 컷신
-public/js/game.js         게임 루프(타이틀→오프닝→플레이→점프스케어→최종→엔딩)
-public/index.html, css/style.css
-test/run.mjs              테스트 (충돌 퍼즈 12만 회, BFS 도달성, 안티치트, HTTP+Neon)
-```
-
-## QA 뷰
-
-- `/?view=ghost&type=longhair|student|necksnap|shadow|sibling` — 귀신 클로즈업
-- `/?view=room&zone=lobby|corridor|classroom|artroom|science|office|bathroom|basement|basement2` — 구역 샷
-- `/?view=cutscene&which=opening|ending&p=0.3` — 컷신 프레임
-- `?fast=1` — 컷신·연출 단축
-
-## 배포
-
-- GitHub: https://github.com/uoctariven6-source/night-school-horror (public)
-- Render: `night-school-horror` (Free, Node, `npm install` → `node server.js`, 환경 변수 `DATABASE_URL`)
-- Neon: 프로젝트 `night-school-horror` (Free, AWS US East 2 Ohio)
-- 기존 수다방(`sudabang-chat`, `render-web-server`)·강동현 게임(`kang-donghyun-date`)과 저장소·DB·서버 100% 분리
+## 디버그 뷰 (QA)
+`?view=room&zone=classroom|library|basement2…`, `?view=ghost&type=teacher|mirror|child…`, `?view=cutscene&which=opening|ending&p=0.5`

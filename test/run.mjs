@@ -1,14 +1,14 @@
-// 「어둠의 학교」 — test suite: world data, collision/wall-clip fuzz, zone locks, clue order,
-// anti-cheat server validation and Neon persistence (isolated schema).
+// 《없는 아이》 v2.0.0 — test suite: world data (12 zones · 5 chapters · 6 puzzles · 8 ghosts), collision/wall-clip fuzz,
+// zone locks & stairs, puzzle rules, full playthrough, anti-cheat server validation and Neon persistence (isolated schema).
 // Run: HORROR_NEON_DATABASE_URL="postgresql://..." DB_DRIVER=neon npm test
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import {
-  ZONES, DOORS, ITEMS, ITEM_MAP, DIARY_IDS, KEY_IDS, OBSTACLES, PATROLS, HIDE_SPOTS, START, FINAL_POINT,
-  PLAYER_RADIUS, SPEEDS, STATIC_RECTS, WALLS,
-  createInitialState, normalizeState, applyAction, canPickup, canOpenDoor, isWalkable, moveWithCollision,
-  zoneAt, accessibleZones, isZoneAccessible, circleInsideRects, rectsFor
+  ZONES, CHAPTERS, DOORS, STAIRS, ITEMS, ITEM_MAP, CLUE_IDS, KEY_IDS, PUZZLE_IDS, PUZZLE_DATA, PUZZLE_SPOTS, SPECIAL_SPOTS, HIDE_SPOTS,
+  GHOSTS, GHOST_COUNT, PATROLS, OBSTACLES, START, FINAL_POINT, PLAYER_RADIUS, SPEEDS, STATIC_RECTS, WALLS, CODE_CLUE_IDS,
+  createInitialState, normalizeState, applyAction, canPickup, canOpenDoor, canTakeStairs, isWalkable, moveWithCollision,
+  zoneAt, accessibleZones, isZoneAccessible, circleInsideRects, rectsFor, obstaclesFor
 } from '../public/js/worldData.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -23,9 +23,9 @@ function check(cond, name, extra = '') {
 function section(t) { console.log(`\n==================== ${t} ====================`); }
 const dist = (ax, az, bx, bz) => Math.hypot(ax - bx, az - bz);
 
-// ------------------------------------------------------------------ grid BFS pathfinder
+// ------------------------------------------------------------------ grid BFS pathfinder (within current floor)
 const GRID = 0.12;
-function findPath(state, start, pred, maxNodes = 260000) {
+function findPath(state, start, pred, maxNodes = 400000) {
   const key = (ix, iz) => `${ix},${iz}`;
   const sIx = Math.round(start.x / GRID), sIz = Math.round(start.z / GRID);
   const q = [[sIx, sIz]];
@@ -40,70 +40,70 @@ function findPath(state, start, pred, maxNodes = 260000) {
       const nx = ix + dx, nz = iz + dz;
       const k = key(nx, nz);
       if (parent.has(k)) continue;
-      const px = nx * GRID, pz = nz * GRID;
-      if (!isWalkable(px, pz, state)) continue;
-      parent.set(k, [ix, iz]);
-      q.push([nx, nz]);
+      if (!isWalkable(nx * GRID, nz * GRID, state)) continue;
+      parent.set(k, [ix, iz]); q.push([nx, nz]);
     }
   }
   if (!found) return null;
-  const pathArr = [];
+  const out = [];
   let cur = found;
-  while (cur) { pathArr.push({ x: cur[0] * GRID, z: cur[1] * GRID }); cur = parent.get(key(cur[0], cur[1])); }
-  pathArr.reverse();
-  return pathArr;
+  while (cur) { out.push({ x: cur[0] * GRID, z: cur[1] * GRID }); cur = parent.get(key(cur[0], cur[1])); }
+  return out.reverse();
 }
 function hopWalk(state, pathPts) {
-  // simulate periodic sync along the path in chunks no longer than 10m (server sync limit 25m)
   let s = state;
-  let acc = 0, last = { x: s.position.x, z: s.position.z };
+  let last = { x: s.position.x, z: s.position.z };
   const syncAt = (p) => {
     const r = applyAction(s, { type: 'sync', pos: { x: p.x, z: p.z, yaw: 0 }, mental: s.mental, playSeconds: s.playSeconds });
-    if (!r.ok) throw new Error('sync failed during walk: ' + r.code + ' ' + r.message);
+    if (!r.ok) throw new Error('sync failed during walk: ' + r.code + ' ' + r.message + ' @' + p.x.toFixed(2) + ',' + p.z.toFixed(2));
     s = r.state;
   };
   for (const p of pathPts) {
-    const d = dist(acc >= 0 ? last.x : p.x, last.z, p.x, p.z);
-    if (d >= 8) { syncAt(p); last = p; }
+    if (dist(last.x, last.z, p.x, p.z) >= 8) { syncAt(p); last = p; }
   }
   const endP = pathPts[pathPts.length - 1];
-  if (dist(last.x, last.z, endP.x, endP.z) > 0.01) syncAt(endP);
+  if (dist(last.x, last.z, endP.x, endP.z) > 0.02) syncAt(endP);
   return s;
+}
+function walkTo(s, pred) {
+  if (!s) return null;
+  const pathPts = findPath(s, s.position, pred);
+  if (!pathPts) return null;
+  return hopWalk(s, pathPts);
 }
 
 // ================================================================== A. world data integrity
 section('A. world data integrity');
-check(ZONES.length === 8, '8개 구역 정의', ZONES.map((z) => z.id).join(','));
-check(DOORS.length === 6, '6개 잠긴 문 정의');
-check(DIARY_IDS.length === 7, '단서 7개', DIARY_IDS.join(','));
-check(KEY_IDS.length === 6, '열쇠 6개', KEY_IDS.join(','));
-check(ITEMS.length === 13, '픽업 아이템 13개');
-check(new Set(ITEMS.map((i) => i.id)).size === 13, '아이템 id 중복 없음');
-check(DOORS.every((d) => ITEM_MAP[d.requires] && ITEM_MAP[d.requires].kind === 'key'), '모든 문은 존재하는 열쇠를 요구');
-check(DOORS.every((d) => d.prereqClues.every((c) => ITEM_MAP[c])), '모든 문의 선행 단서가 존재');
-check(ITEMS.every((it) => it.reqClues.every((c) => ITEM_MAP[c] && ITEM_MAP[c].kind === 'clue')), '모든 아이템의 선행 단서가 존재');
-check(ITEMS.filter((i) => i.kind === 'clue').every((c) => {
-  const idx = DIARY_IDS.indexOf(c.id);
-  return idx === 0 || c.reqClues.includes(DIARY_IDS[idx - 1]);
-}), '단서는 반드시 직전 단서를 요구(순서 강제)');
-// doors chain: each door's prereq clues == all clues unlocked so far
-{
-  const seq = ['shoe', 'diary1', 'key_classroom', 'd_classroom', 'doll', 'key_art', 'd_art', 'diary2', 'key_science', 'd_science', 'flashlight', 'key_office', 'd_office', 'diary3', 'key_bathroom', 'd_bathroom', 'ribbon', 'key_basement', 'd_basement'];
-  check(seq.length === 13 + 6, '진행 시퀀스가 아이템 13 + 문 6으로 구성');
-  let ok = true;
-  for (const d of DOORS) {
-    const clueCountBefore = d.prereqClues.length;
-    const keyIdx = seq.indexOf(d.requires);
-    const doorIdx = seq.indexOf(d.id);
-    const cluesBeforeDoor = seq.slice(0, doorIdx).filter((id) => ITEM_MAP[id] && ITEM_MAP[id].kind === 'clue');
-    if (keyIdx < 0 || keyIdx > doorIdx || cluesBeforeDoor.length !== clueCountBefore) ok = false;
-  }
-  check(ok, '열쇠·단서가 항상 해당 문보다 먼저 획득되도록 배치');
-}
-// patrol waypoints are walkable without any doors open & stay in their zone
+check(ZONES.length === 12, '12개 구역 정의', ZONES.map((z) => z.id).join(','));
+check(CHAPTERS.length === 5, '5개 챕터 정의', CHAPTERS.map((c) => c.id).join(','));
+check(CHAPTERS.every((c) => c.zones.every((z) => ZONES.some((zz) => zz.id === z))) && CHAPTERS.reduce((n, c) => n + c.zones.length, 0) === 12, '챕터별 구역이 12구역을 빠짐없이 덮음');
+check(GHOST_COUNT === 8 && GHOSTS.length === 8, '귀신 8종 정의', GHOSTS.map((g) => g.id).join(','));
+check(DOORS.length === 9, '문 9개 정의 (방 8 + 잠긴 방)');
+check(STAIRS.length === 6, '계단 6개 정의');
+check(PUZZLE_IDS.length === 6, '퍼즐 6종 정의', PUZZLE_IDS.join(','));
+check(CLUE_IDS.length === 11, '단서 11개', CLUE_IDS.join(','));
+check(KEY_IDS.length === 7, '열쇠 7개', KEY_IDS.join(','));
+check(ITEMS.length === 18 && new Set(ITEMS.map((i) => i.id)).size === 18, '픽업 아이템 18개 · id 중복 없음');
+check(DOORS.every((d) => !d.requires || (ITEM_MAP[d.requires] && ITEM_MAP[d.requires].kind === 'key')), '모든 문의 열쇠는 존재하는 key 아이템');
+check(DOORS.every((d) => (d.prereqClues || []).every((c) => ITEM_MAP[c] && ITEM_MAP[c].kind === 'clue')), '모든 문의 선행 단서 존재');
+check(DOORS.every((d) => (d.reqPuzzles || []).every((p) => PUZZLE_IDS.includes(p))), '모든 문의 선행 퍼즐 유효');
+check(ITEMS.every((it) => (it.reqClues || []).every((c) => ITEM_MAP[c] && ITEM_MAP[c].kind === 'clue')), '모든 아이템의 선행 단서 존재');
+check(ITEMS.every((it) => (it.reqPuzzles || []).every((p) => PUZZLE_IDS.includes(p))), '모든 아이템의 선행 퍼즐 유효');
+check(ITEMS.every((it) => zoneAt(it.pos[0], it.pos[1]) === it.zone || ZONES.some((z) => z.id === it.zone)), '모든 아이템 zone 유효');
+// puzzles data
+check(PUZZLE_DATA.p1.desks.length === 6 && new Set(PUZZLE_DATA.p1.initial).size === 6 && PUZZLE_DATA.p1.initial.every((n) => n >= 0 && n <= 5), '퍼즐1: 책상 6개 + 초기 배치 순열');
+{ const hs = PUZZLE_DATA.p1.initial.map((i) => PUZZLE_DATA.p1.desks[i].height); let asc = true; for (let i = 1; i < hs.length; i++) if (hs[i] < hs[i - 1]) asc = false; check(!asc, '퍼즐1: 초기 배치는 키 순서가 아님(풀어야 함)'); }
+check(PUZZLE_DATA.p2.code === '321', '퍼즐2: 약품장 자물쇠 정답 321');
+check(JSON.stringify(PUZZLE_DATA.p3.sequence) === JSON.stringify(['sun', 'moon', 'star']), '퍼즐3: 해 → 달 → 별');
+check(PUZZLE_DATA.p4.answer === 'low', "퍼즐4: 사라진 책 '시각' = 가장 낮은 책장");
+check(JSON.stringify(PUZZLE_DATA.p5.sequence) === JSON.stringify(['piano', 'bell', 'musicbox']), '퍼즐5: 피아노 → 종 → 오르골');
+check(PUZZLE_DATA.p6.code === '3331', '퍼즐6: 잠긴 방 4자리 암호 3331');
+{ const order = ['child_drawing', 'recorder', 'tape', 'old_letter']; const digits = order.map((id) => ITEM_MAP[id].codeDigit.digit).join(''); check(CODE_CLUE_IDS.length === 4 && order.every((id) => CODE_CLUE_IDS.includes(id)) && digits === PUZZLE_DATA.p6.code, '퍼즐6 암호 단서 4개(보건실·과학실·음악실·도서관)의 숫자 = 3331', digits); }
+check(['child_drawing', 'recorder', 'tape', 'old_letter'].map((id) => ITEM_MAP[id].codeDigit.zone).join(',') === '보건실,과학실,음악실,도서관', '암호 단서 구역 라벨 순서');
+// patrols walkable
 for (const [id, p] of Object.entries(PATROLS)) {
+  const st = createInitialState(); for (const d of DOORS) st.doors[d.id] = true;
   let ok = true, why = '';
-  const st = createInitialState();
   for (let i = 0; i < p.points.length; i++) {
     const a = p.points[i], b = p.points[(i + 1) % p.points.length];
     const steps = Math.ceil(dist(a[0], a[1], b[0], b[1]) / 0.08);
@@ -116,215 +116,373 @@ for (const [id, p] of Object.entries(PATROLS)) {
   }
   check(ok, `귀신 순찰 경로(${id})가 ${p.zone} 안에서 충돌 없이 이어짐`, why);
 }
-check(HIDE_SPOTS.every((h) => isWalkable(h.pos[0], h.pos[1], createInitialState()) && zoneAt(h.pos[0], h.pos[1]) === h.zone), '숨기 장소 3곳 모두 도달 가능');
-check(isWalkable(START.x, START.z, createInitialState()) && zoneAt(START.x, START.z) === 'lobby', '시작 위치가 로비 안 유효 좌표');
+// hide spots walkable
+check(HIDE_SPOTS.every((h) => isWalkable(h.pos[0], h.pos[1], createInitialState()) && zoneAt(h.pos[0], h.pos[1]) === h.zone), '숨기 장소 5곳 모두 도달 가능한 워커블 좌표');
+// spots: some walkable point within radius inside zone
+{
+  const allOpen = createInitialState(); for (const d of DOORS) allOpen.doors[d.id] = true; for (const k of KEY_IDS) allOpen.keys.push(k);
+  const reachable = (sp) => {
+    for (let r = 0.3; r <= sp.radius; r += 0.15) for (let a = 0; a < 6.28; a += 0.3) {
+      const x = sp.pos[0] + Math.cos(a) * r, z = sp.pos[1] + Math.sin(a) * r;
+      if (isWalkable(x, z, allOpen) && zoneAt(x, z) === sp.zone) return true;
+    }
+    return false;
+  };
+  check(PUZZLE_SPOTS.every(reachable), '퍼즐 스팟 18개 모두 상호작용 반경 내 워커블 지점 존재');
+  check(SPECIAL_SPOTS.every(reachable), '관찰 스팟 10개 모두 반경 내 워커블 지점 존재');
+  check(PUZZLE_SPOTS.every((s) => PUZZLE_DATA[s.puzzle] && PUZZLE_DATA[s.puzzle].zone === s.zone), '퍼즐 스팟의 퍼즐·구역 일치');
+}
+// stairs
+{
+  const allOpen = createInitialState(); for (const d of DOORS) allOpen.doors[d.id] = true; for (const k of KEY_IDS) allOpen.keys.push(k);
+  check(STAIRS.every((s) => isWalkable(s.pos[0], s.pos[1], createInitialState()) && zoneAt(s.pos[0], s.pos[1]) === s.fromZone), '계단 출발 지점 6곳 모두 fromZone 안 워커블');
+  check(STAIRS.every((s) => isWalkable(s.to.x, s.to.z, allOpen) && !!zoneAt(s.to.x, s.to.z)), '계단 도착 지점 6곳 모두 워커블');
+  const byId = Object.fromEntries(STAIRS.map((s) => [s.id, s]));
+  check(zoneAt(byId.s_1f_2f_up.to.x, byId.s_1f_2f_up.to.z) === 'corridor2' && zoneAt(byId.s_2f_3f_up.to.x, byId.s_2f_3f_up.to.z) === 'stair3' && zoneAt(byId.s_1f_b1_down.to.x, byId.s_1f_b1_down.to.z) === 'basement', '계단 연결: 1F↔2F↔3F, 1F↔B1 구역 일치');
+}
+check(isWalkable(START.x, START.z, createInitialState()) && zoneAt(START.x, START.z) === 'lobby', '시작 위치가 1층 현관 워커블 좌표');
 check(OBSTACLES.every((o) => o.rect[0] < o.rect[2] && o.rect[1] < o.rect[3]), '모든 장애물 AABB 유효');
+check(WALLS.every((w) => Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]) > 0.05), '모든 벽 세그먼트 유효');
 
 // ================================================================== B. collision & wall-clip fuzz
 section('B. collision & wall-clip fuzz');
 {
   const st = createInitialState();
-  // direct wall-crossing attempts
   const attempts = [
     { from: [-16.0, 0.0], d: [0, -6], name: '복도 → 잠긴 1학년 교실 벽 통과 시도' },
-    { from: [-7.0, 0.0], d: [0, -6], name: '복도 → 잠긴 미술실 벽 통과 시도' },
-    { from: [2.0, 0.0], d: [0, -6], name: '복도 → 잠긴 과학실 벽 통과 시도' },
-    { from: [11.0, 0.0], d: [0, -6], name: '복도 → 잠긴 교무실 벽 통과 시도' },
-    { from: [8.0, 1.0], d: [0, 6], name: '복도 → 잠긴 화장실 벽 통과 시도' },
-    { from: [19.0, 0.0], d: [6, 0], name: '복도 → 잠긴 지하실 철문 통과 시도' },
-    { from: [0.0, 6.5], d: [0, 8], name: '로비 → 정문(외곽 경계) 통과 시도' },
-    { from: [-16.0, -3.0], d: [0, 4], name: '교실(문 열림) → 복도 벽 통과 시도 (문 아님)' },
+    { from: [-7.0, 0.0], d: [0, -6], name: '복도 → 잠긴 교무실 벽 통과 시도' },
+    { from: [2.0, 0.0], d: [0, -6], name: '복도 → 잠긴 보건실 벽 통과 시도' },
+    { from: [10.0, 1.0], d: [0, 6], name: '복도 → 잠긴 화장실 벽 통과 시도' },
+    { from: [0.0, 6.5], d: [0, 8], name: '현관 → 정문(외곽 경계) 통과 시도' },
+    { from: [-19.0, 0.0], d: [-4, 0], name: '1층 복도 서쪽 외곽 통과 시도' },
+    { from: [19.0, 1.0], d: [4, 0], name: '1층 복도 동쪽 외곽 통과 시도' },
+    { from: [-18.3, -3.0], d: [0, 4], name: '교실(문 열림) → 복도 벽 통과 시도 (문 아님)' },
     { from: [-19.0, -6.5], d: [-3, 0], name: '교실 → 서쪽 외곽 벽 통과 시도' },
-    { from: [-2.9, 4.6], d: [-2, 0], name: '로비 → 신발장 장애물 통과 시도' },
-    { from: [0.0, 4.0], d: [2.0, 2.2], name: '로비 → 보안데스크 장애물 대각선 통과 시도' }
+    { from: [-2.9, 4.6], d: [-2, 0], name: '현관 → 신발장 장애물 통과 시도' },
+    { from: [72.0, 0.0], d: [0, -6], name: '2층 복도 → 잠긴 과학실 벽 통과 시도' },
+    { from: [88.0, 0.0], d: [0, -6], name: '2층 복도 → 잠긴 도서관 벽 통과 시도' },
+    { from: [154.0, 0.0], d: [0, -6], name: '3층 복도 → 잠긴 음악실 벽 통과 시도' },
+    { from: [167.0, 0.0], d: [0, -6], name: '3층 복도 → 잠긴 방송실 벽 통과 시도' },
+    { from: [240.0, -3.2], d: [6, 0], name: '지하 창고 → 잠긴 방 벽 통과 시도 (잠김)' },
+    { from: [229.0, 0.0], d: [-4, 0], name: '지하 창고 서쪽 외곽 통과 시도' }
   ];
   for (const a of attempts) {
-    const s = { ...st };
+    const s = structuredClone(st);
     if (a.name.includes('문 열림')) s.doors = { d_classroom: true };
-    if (a.name.includes('교실 → 서쪽')) s.doors = { d_classroom: true };
-    // place the player at a valid point near `from`
     let sx = a.from[0], sz = a.from[1];
-    if (!isWalkable(sx, sz, s)) { // nudge to nearest walkable
-      outer: for (let r = 0.1; r < 2; r += 0.1) for (let ang = 0; ang < 6.28; ang += 0.4) {
-        const nx = sx + Math.cos(ang) * r, nz = sz + Math.sin(ang) * r;
-        if (isWalkable(nx, nz, s)) { sx = nx; sz = nz; break outer; }
-      }
-    }
+    if (!isWalkable(sx, sz, s)) { outer: for (let r = 0.1; r < 2; r += 0.1) for (let ang = 0; ang < 6.28; ang += 0.4) { const nx = sx + Math.cos(ang) * r, nz = sz + Math.sin(ang) * r; if (isWalkable(nx, nz, s)) { sx = nx; sz = nz; break outer; } } }
     const res = moveWithCollision(s, sx, sz, a.d[0], a.d[1]);
-    const crossed = (() => {
-      const zoneBefore = zoneAt(sx, sz), zoneAfter = zoneAt(res.x, res.z);
-      if (zoneBefore === 'corridor' && zoneAfter !== 'corridor' && zoneAfter !== 'lobby') return true; // locked rooms
-      return false;
-    })();
-    const ok = isWalkable(res.x, res.z, s) && !crossed && dist(sx, sz, res.x, res.z) < Math.hypot(a.d[0], a.d[1]) + 1e-6;
-    check(ok, a.name, `start(${sx.toFixed(2)},${sz.toFixed(2)}) → end(${res.x.toFixed(2)},${res.z.toFixed(2)}) 거리 ${dist(sx, sz, res.x, res.z).toFixed(2)}m / 요청 ${Math.hypot(a.d[0], a.d[1]).toFixed(2)}m`);
+    const zBefore = zoneAt(sx, sz), zAfter = zoneAt(res.x, res.z);
+    const ok = isWalkable(res.x, res.z, s) && dist(sx, sz, res.x, res.z) < Math.hypot(a.d[0], a.d[1]) - 1e-6 && zBefore === zAfter;
+    check(ok, a.name, `start(${sx.toFixed(2)},${sz.toFixed(2)}) → end(${res.x.toFixed(2)},${res.z.toFixed(2)}) zone ${zBefore}→${zAfter}`);
   }
-  // speed cap sanity: a single 0.05s frame at sprint speed ≤ 0.218m
   check(SPEEDS.sprint * 0.05 < 0.25 && SPEEDS.walk < SPEEDS.sprint && SPEEDS.sprint <= 4.5, '이동 속도 상한 설정 (걷기 2.7 / 달리기 4.35 m/s)');
 }
 {
-  // randomized fuzz: 120k aggressive moves with huge deltas from reachable positions
-  let seed = 1234567;
+  // randomized fuzz on 1F with classroom+office+infirmary open (250k aggressive moves)
+  let seed = 7654321;
   const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
-  const st = createInitialState();
-  st.doors = { d_classroom: true };
-  let cur = { x: START.x, z: START.z };
-  let bad = 0, clipped = 0, escaped = 0;
-  const reachable = new Set(['lobby', 'corridor', 'classroom']);
-  for (let i = 0; i < 120000; i++) {
-    const ang = rnd() * Math.PI * 2;
-    const len = rnd() * rnd() * 1.6; // up to 1.6m per call
+  const st = createInitialState(); st.doors = { d_classroom: true, d_office: true, d_infirmary: true };
+  const allowed = new Set(['lobby', 'classroom', 'office', 'infirmary']);
+  let cur = { x: START.x, z: START.z }, bad = 0, escaped = 0, clipped = 0;
+  for (let i = 0; i < 250000; i++) {
+    const ang = rnd() * Math.PI * 2, len = rnd() * rnd() * 1.6;
     const step = moveWithCollision(st, cur.x, cur.z, Math.cos(ang) * len, Math.sin(ang) * len, PLAYER_RADIUS);
     if (!isWalkable(step.x, step.z, st)) bad++;
     const z = zoneAt(step.x, step.z);
-    if (!z || !reachable.has(z)) escaped++;
+    if (!z || !allowed.has(z)) escaped++;
     if (Math.hypot(step.x - cur.x, step.z - cur.z) < 1e-9) clipped++;
     cur = step;
-    if (i % 4000 === 3999) { // occasionally teleport back to a valid corridor/lobby spot (seeded jump)
-      cur = { x: START.x + (rnd() - 0.5) * 6, z: 2.4 + rnd() * 4.8 };
-      if (!isWalkable(cur.x, cur.z, st)) cur = { x: START.x, z: START.z };
-    }
+    if (i % 4000 === 3999) { cur = { x: START.x + (rnd() - 0.5) * 6, z: 2.4 + rnd() * 4.8 }; if (!isWalkable(cur.x, cur.z, st)) cur = { x: START.x, z: START.z }; }
   }
-  check(bad === 0 && escaped === 0, '120,000회 무작위 대형 이동 퍼즈: 벽·경계·장애물·잠긴 구역 침범 0건', `무효 ${bad} / 탈출 ${escaped} / 충돌로 막힘 ${clipped}`);
+  check(bad === 0 && escaped === 0, '250,000회 무작위 대형 이동 퍼즈: 벽·경계·장애물·잠긴 구역 침범 0건', `무효 ${bad} / 탈출 ${escaped} / 충돌로 막힘 ${clipped}`);
 }
 {
-  // open door allows passage through the doorway (no false blocking)
-  const st = createInitialState();
-  st.doors = { d_classroom: true };
-  let p = { x: -16.0, z: 0.0 };
-  const res = moveWithCollision(st, p.x, p.z, 0, -4.0);
-  check(zoneAt(res.x, res.z) === 'classroom', '열린 문(1학년 교실)으로는 정상 통과', `end(${res.x.toFixed(2)}, ${res.z.toFixed(2)}) zone=${zoneAt(res.x, res.z)}`);
-  const res2 = moveWithCollision(createInitialState(), p.x, p.z, 0, -4.0);
-  check(zoneAt(res2.x, res2.z) === 'corridor', '닫힌 문은 물리적으로 통과 불가', `end z=${res2.z.toFixed(2)}`);
+  // 3F + B1 fuzz
+  let seed = 24681357;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  const st = createInitialState(); for (const d of DOORS) st.doors[d.id] = true; for (const k of KEY_IDS) st.keys.push(k);
+  const starts = [{ x: 154, z: 0, allowed: new Set(['stair3', 'music', 'broadcast']) }, { x: 236, z: 0, allowed: new Set(['basement']) }];
+  let bad = 0, escaped = 0;
+  for (const sv of starts) {
+    let cur = { x: sv.x, z: sv.z };
+    for (let i = 0; i < 80000; i++) {
+      const ang = rnd() * Math.PI * 2, len = rnd() * rnd() * 1.6;
+      const step = moveWithCollision(st, cur.x, cur.z, Math.cos(ang) * len, Math.sin(ang) * len, PLAYER_RADIUS);
+      if (!isWalkable(step.x, step.z, st)) bad++;
+      const z = zoneAt(step.x, step.z);
+      if (!z || !sv.allowed.has(z)) escaped++;
+      cur = step;
+      if (i % 4000 === 3999) { cur = { x: sv.x + (rnd() - 0.5) * 4, z: sv.z + (rnd() - 0.5) * 4 }; if (!isWalkable(cur.x, cur.z, st)) cur = { x: sv.x, z: sv.z }; }
+    }
+  }
+  check(bad === 0 && escaped === 0, '3F·B1 160,000회 무작위 이동 퍼즈: 잠긴 방 벽·외곽 침범 0건', `무효 ${bad} / 탈출 ${escaped}`);
+}
+{
+  // open door allows passage, closed door blocks, inner locked room opens only with d_locked
+  const st = createInitialState(); st.doors = { d_classroom: true };
+  const res = moveWithCollision(st, -16.0, 0.0, 0, -4.0);
+  check(zoneAt(res.x, res.z) === 'classroom', '열린 문(1학년 교실)으로는 정상 통과', `end(${res.x.toFixed(2)}, ${res.z.toFixed(2)})`);
+  const res2 = moveWithCollision(createInitialState(), -16.0, 0.0, 0, -4.0);
+  check(zoneAt(res2.x, res2.z) === 'lobby', '닫힌 문은 물리적으로 통과 불가', `end z=${res2.z.toFixed(2)}`);
+  const stB = createInitialState(); for (const d of DOORS) stB.doors[d.id] = true; delete stB.doors.d_locked;
+  const resBlocked = moveWithCollision(stB, 243.4, -3.2, 4.0, 0);
+  check(resBlocked.x < 244.4, '잠긴 방 문(d_locked) 닫힘: 내부 진입 물리 차단', `x=${resBlocked.x.toFixed(2)}`);
+  stB.doors.d_locked = true;
+  const resOpen = moveWithCollision(stB, 243.4, -3.2, 4.0, 0);
+  check(resOpen.x > 246.0, '잠긴 방 문(d_locked) 열림: 내부 진입 가능', `x=${resOpen.x.toFixed(2)}`);
 }
 
 // ================================================================== C. reachability with BFS
 section('C. zone locks & reachability');
 {
   const st = createInitialState();
-  const reachesZone = (s, zone) => {
-    const target = STATIC_RECTS.find((r) => r.zone === zone && !r.id.startsWith('arch'));
-    const c = [(target.rect[0] + target.rect[2]) / 2, (target.rect[1] + target.rect[3]) / 2];
-    const pathPts = findPath(s, s.position, (x, z) => zoneAt(x, z) === zone);
-    return !!pathPts;
-  };
-  // closed state: only lobby & corridor
+  const reachesZone = (s, zone) => !!findPath(s, s.position, (x, z) => zoneAt(x, z) === zone);
   const acc0 = accessibleZones(st);
-  check(acc0.has('lobby') && acc0.has('corridor') && !acc0.has('classroom') && !acc0.has('basement') && !acc0.has('bathroom'), '시작 상태 접근 가능 구역 = 로비·복도 뿐');
-  check(!reachesZone(st, 'classroom') && !reachesZone(st, 'artroom') && !reachesZone(st, 'science') && !reachesZone(st, 'office') && !reachesZone(st, 'bathroom') && !reachesZone(st, 'basement'), 'BFS: 잠긴 6개 구역은 처음에 물리적으로 도달 불가');
-  check(reachesZone(st, 'corridor'), 'BFS: 로비 → 복도는 항상 도달 가능');
-  // with all doors open: every zone reachable
-  const stAll = createInitialState();
-  for (const d of DOORS) stAll.doors[d.id] = true;
-  const allZones = ZONES.map((z) => z.id);
-  const reach = allZones.filter((z) => reachesZone(stAll, z));
-  check(reach.length === 8, 'BFS: 모든 문을 열면 8개 구역 전부 도달 가능', reach.join(','));
-  // each individual door: closed door blocks its zone even if all other doors are open
+  check(acc0.size === 1 && acc0.has('lobby'), '시작 상태 접근 가능 구역 = 1층 현관·복도 뿐');
+  const lockedZones = ZONES.map((z) => z.id).filter((z) => z !== 'lobby');
+  check(lockedZones.every((z) => !reachesZone(st, z)), 'BFS: 잠긴 11개 구역은 처음에 물리적으로 도달 불가');
+  const stAll = createInitialState(); for (const d of DOORS) stAll.doors[d.id] = true; for (const k of KEY_IDS) stAll.keys.push(k);
+  check(accessibleZones(stAll).size === 12, '모든 문·열쇠 확보 시 12구역 전부 접근 가능(그래프)');
+  // 1F reachable zones with all doors/keys
+  const floorReach = (ox, zones) => {
+    const s = structuredClone(stAll); s.position = { x: ox, z: 0, yaw: 0 };
+    return zones.filter((z) => reachesZone(s, z));
+  };
+  check(floorReach(0, ['classroom', 'office', 'infirmary', 'bathroom', 'corridor2', 'science', 'library', 'stair3', 'music', 'broadcast', 'basement']).length === 4, 'BFS(1F): 1F의 교실·교무실·보건실·화장실 4개 방 도달 가능, 타 층은 물리적으로 분리');
+  check(floorReach(80, ['science', 'library', 'corridor2']).length === 3, 'BFS(2F): 2층 복도에서 과학실·도서관 도달');
+  check(floorReach(160, ['music', 'broadcast', 'stair3']).length === 3, 'BFS(3F): 3층 계단에서 음악실·방송실 도달');
+  const sB = structuredClone(stAll); sB.position = { x: 236, z: 0, yaw: 0 }; sB.doors.d_locked = false;
+  const inPen = (x, z) => x > 245.3 && x < 250.5 && z > -5.0 && z < -2.0;
+  const lockedRoomOpen = !!findPath(sB, sB.position, inPen);
+  sB.doors.d_locked = true;
+  const lockedRoomOpen2 = !!findPath(sB, sB.position, inPen);
+  check(!lockedRoomOpen && lockedRoomOpen2, 'BFS(지하): 잠긴 방은 문 열기 전엔 도달 불가, 연 뒤엔 도달 가능');
+  // each individual door blocks its zone even if all other doors open
   let blockedOK = true;
   for (const d of DOORS) {
-    const s = createInitialState();
-    for (const o of DOORS) if (o.id !== d.id) s.doors[o.id] = true;
-    if (reachesZone(s, d.zone)) blockedOK = false;
+    if (d.id === 'd_locked') continue; // inner room shares the basement zone; physical blocking tested separately
+    const s = createInitialState(); for (const o of DOORS) if (o.id !== d.id) s.doors[o.id] = true;
+    for (const k of KEY_IDS) if (k !== d.requires) s.keys.push(k);
+    if (isZoneAccessible(d.zone, s)) blockedOK = false;
   }
-  check(blockedOK, '어느 한 문이라도 닫혀 있으면 해당 구역은 도달 불가 (문 잠금 물리 차단)');
-  // hidden outer area is never reachable: sample points outside walkable rects
-  const outside = [[-10, 5], [15, 5], [0, 12], [-25, 0], [25, 3.5], [30, 6], [0, -12], [21, -3]];
-  check(outside.every(([x, z]) => !isWalkable(x, z, stAll)), '외곽·벽 내부·미사용 공간은 항상 진입 불가');
+  check(blockedOK, '어느 한 문이라도 닫혀 있으면 해당 구역은 접근 불가(구역 그래프)');
+  // stairs gates
+  check(!isZoneAccessible('corridor2', createInitialState()) && !isZoneAccessible('stair3', Object.assign(createInitialState(), { keys: ['key_2f'] })) && !isZoneAccessible('basement', Object.assign(createInitialState(), { keys: ['key_2f', 'key_3f'] })), '계단 열쇠 없이는 2층·3층·지하 구역 접근 불가');
+  const outside = [[-10, 5], [15, 5], [0, 12], [-25, 0], [30, 3.5], [0, -12], [45, 0], [80, 8], [120, 0], [219, 0], [255, 0], [245, -8], [245, 8], [244.75, 7.2], [246, 7.2]];
+  check(outside.every(([x, z]) => !isWalkable(x, z, stAll)), '외곽·층 사이 공간·미사용 공간은 항상 진입 불가');
 }
 
-// ================================================================== D. game rules / clue order / anti-cheat
-section('D. clue order & anti-cheat rules');
+// ================================================================== D. game rules / full playthrough / anti-cheat
+section('D. puzzles, full playthrough & anti-cheat rules');
+const PUZZLE_ACTIONS = {
+  p1: (() => {
+    // selection-sort swaps to turn initial into ascending height order
+    const init = [...PUZZLE_DATA.p1.initial]; const target = init.map((_, i) => i).sort((a, b) => PUZZLE_DATA.p1.desks[a].height - PUZZLE_DATA.p1.desks[b].height);
+    const cur = [...init]; const swaps = [];
+    for (let i = 0; i < 6; i++) { if (cur[i] === target[i]) continue; const j = cur.indexOf(target[i]); [cur[i], cur[j]] = [cur[j], cur[i]]; swaps.push([i, j]); }
+    return swaps;
+  })(),
+  p2: '321', p3: ['sun', 'moon', 'star'], p4: 'low', p5: ['piano', 'bell', 'musicbox'], p6: '3331'
+};
+const SPOT_FOR = {
+  p1: (slot) => PUZZLE_SPOTS.find((s) => s.puzzle === 'p1' && s.slot === slot),
+  p2: () => PUZZLE_SPOTS.find((s) => s.id === 'p2_lock'),
+  p3: (c) => PUZZLE_SPOTS.find((s) => s.puzzle === 'p3' && s.choice === c),
+  p4: () => PUZZLE_SPOTS.find((s) => s.id === 'p4_low'),
+  p5: (c) => PUZZLE_SPOTS.find((s) => s.puzzle === 'p5' && s.choice === c),
+  p6: () => PUZZLE_SPOTS.find((s) => s.id === 'p6_lock')
+};
+
+// local (pure reducer) full run
 {
-  // full intended playthrough (simulated walking via BFS)
-  const order = ['shoe', 'diary1', 'key_classroom', 'd_classroom', 'doll', 'key_art', 'd_art', 'diary2', 'key_science', 'd_science', 'flashlight', 'key_office', 'd_office', 'diary3', 'key_bathroom', 'd_bathroom', 'ribbon', 'key_basement', 'd_basement', 'sibling', 'ending'];
   let s = createInitialState();
-  let allOk = true, detail = '';
-  const seqLog = [];
-  const reachedItems = [];
-  for (const stepId of order) {
-    let pathPts = null;
-    if (ITEM_MAP[stepId]) {
-      const it = ITEM_MAP[stepId];
-      pathPts = findPath(s, s.position, (x, z) => zoneAt(x, z) === it.zone && dist(x, z, it.pos[0], it.pos[1]) <= 2.2);
-      if (!pathPts) { allOk = false; detail = `no path to ${stepId}`; break; }
-      s = hopWalk(s, pathPts);
-      const p = s.position;
-      const r = applyAction(s, { type: 'pickup', id: stepId, pos: { x: p.x, z: p.z, yaw: 0 } });
-      if (!r.ok) { allOk = false; detail = `pickup ${stepId} failed: ${r.code} ${r.message}`; break; }
-      s = r.state;
-      reachedItems.push(stepId);
-    } else if (stepId.startsWith('d_') && stepId !== 'doll') {
-      const door = DOORS.find((d) => d.id === stepId);
-      pathPts = findPath(s, s.position, (x, z) => dist(x, z, door.center[0], door.center[1]) <= 2.3 && isZoneAccessible(zoneAt(x, z), s));
-      if (!pathPts) { allOk = false; detail = `no path to door ${stepId}`; break; }
-      s = hopWalk(s, pathPts);
-      const p = s.position;
-      const r = applyAction(s, { type: 'openDoor', id: stepId, pos: { x: p.x, z: p.z, yaw: 0 } });
-      if (!r.ok) { allOk = false; detail = `openDoor ${stepId} failed: ${r.code} ${r.message}`; break; }
-      s = r.state;
-    } else if (stepId === 'sibling') {
-      pathPts = findPath(s, s.position, (x, z) => zoneAt(x, z) === 'basement' && dist(x, z, FINAL_POINT.x, FINAL_POINT.z) <= 3.0);
-      if (!pathPts) { allOk = false; detail = 'no path to sibling'; break; }
-      s = hopWalk(s, pathPts);
-      const p = s.position;
-      const r = applyAction(s, { type: 'sibling', pos: { x: p.x, z: p.z, yaw: 0 } });
-      if (!r.ok) { allOk = false; detail = `sibling failed: ${r.code} ${r.message}`; break; }
-      s = r.state;
-    } else if (stepId === 'ending') {
-      const r = applyAction(s, { type: 'ending' });
-      if (!r.ok) { allOk = false; detail = `ending failed: ${r.code} ${r.message}`; break; }
-      s = r.state;
+  let allOk = true, detail = '', stepsDone = 0;
+  const log = [];
+  const gotoSpot = (sp, shrink = 0.25) => {
+    s = walkTo(s, (x, z) => zoneAt(x, z) === sp.zone && dist(x, z, sp.pos[0], sp.pos[1]) <= sp.radius - shrink);
+    return !!s;
+  };
+  const act = (action, label) => {
+    const r = applyAction(s, action);
+    if (!r.ok) { allOk = false; detail = `${label}: ${r.code} ${r.message}`; return null; }
+    s = r.state; stepsDone++; log.push(label);
+    return r;
+  };
+  const doItem = (id) => {
+    const it = ITEM_MAP[id];
+    s = walkTo(s, (x, z) => zoneAt(x, z) === it.zone && dist(x, z, it.pos[0], it.pos[1]) <= 2.3);
+    if (!s) { allOk = false; detail = `no path to item ${id}`; return; }
+    act({ type: 'pickup', id, pos: { x: s.position.x, z: s.position.z, yaw: 0 } }, `pickup ${id}`);
+  };
+  const doDoor = (id) => {
+    const d = DOORS.find((x) => x.id === id);
+    s = walkTo(s, (x, z) => dist(x, z, d.center[0], d.center[1]) <= 2.3 && isZoneAccessible(zoneAt(x, z), s));
+    if (!s) { allOk = false; detail = `no path to door ${id}`; return; }
+    act({ type: 'openDoor', id, pos: { x: s.position.x, z: s.position.z, yaw: 0 } }, `openDoor ${id}`);
+  };
+  const doStairs = (id) => {
+    const stt = STAIRS.find((x) => x.id === id);
+    s = walkTo(s, (x, z) => zoneAt(x, z) === stt.fromZone && dist(x, z, stt.pos[0], stt.pos[1]) <= 2.2);
+    if (!s) { allOk = false; detail = `no path to stairs ${id}`; return; }
+    act({ type: 'stairs', id, pos: { x: s.position.x, z: s.position.z, yaw: 0 } }, `stairs ${id}`);
+  };
+  const doPuzzle = (pid) => {
+    if (pid === 'p1') {
+      for (const [a, b] of PUZZLE_ACTIONS.p1) {
+        const sp = SPOT_FOR.p1(a);
+        s = walkTo(s, (x, z) => zoneAt(x, z) === 'classroom' && dist(x, z, sp.pos[0], sp.pos[1]) <= sp.radius - 0.3);
+        if (!s) { allOk = false; detail = 'no path to desk'; return; }
+        act({ type: 'p1swap', a, b, pos: { x: s.position.x, z: s.position.z, yaw: 0 } }, `p1swap ${a}<->${b}`);
+      }
+    } else if (pid === 'p2' || pid === 'p6') {
+      const sp = SPOT_FOR[pid]();
+      if (!gotoSpot(sp)) { allOk = false; detail = `no path to ${pid}`; return; }
+      act({ type: 'puzzleCode', puzzle: pid, code: PUZZLE_ACTIONS[pid], pos: { x: s.position.x, z: s.position.z, yaw: 0 } }, `puzzle ${pid}`);
+    } else if (pid === 'p3' || pid === 'p5') {
+      for (const c of PUZZLE_ACTIONS[pid]) {
+        const sp = SPOT_FOR[pid](c);
+        if (!gotoSpot(sp)) { allOk = false; detail = `no path to ${pid}:${c}`; return; }
+        act({ type: 'puzzlePick', puzzle: pid, choice: c, pos: { x: s.position.x, z: s.position.z, yaw: 0 } }, `puzzle ${pid}:${c}`);
+      }
+    } else if (pid === 'p4') {
+      const sp = SPOT_FOR.p4();
+      if (!gotoSpot(sp)) { allOk = false; detail = 'no path to p4'; return; }
+      act({ type: 'puzzleShelf', shelf: 'low', pos: { x: s.position.x, z: s.position.z, yaw: 0 } }, 'puzzle p4');
     }
-    seqLog.push(stepId);
+  };
+
+  doItem('toy'); doItem('slipper'); doItem('signboard'); doItem('key_classroom');
+  doDoor('d_classroom');
+  doPuzzle('p1');
+  doItem('key_office');
+  doDoor('d_office');
+  doItem('student_record'); doItem('key_infirmary');
+  doDoor('d_infirmary');
+  doItem('child_drawing');
+  doPuzzle('p2');
+  doItem('key_bathroom');
+  doDoor('d_bathroom');
+  doItem('key_2f');
+  doStairs('s_1f_2f_up');
+  doItem('note_dark');
+  doDoor('d_science');
+  doPuzzle('p3');
+  doItem('recorder');
+  doDoor('d_library');
+  doPuzzle('p4');
+  doItem('old_letter'); doItem('key_3f');
+  doStairs('s_2f_3f_up');
+  doDoor('d_music');
+  doPuzzle('p5');
+  doItem('tape');
+  doDoor('d_broadcast');
+  doItem('student_list'); doItem('key_basement');
+  doStairs('s_3f_2f_down'); doStairs('s_2f_1f_down'); doStairs('s_1f_b1_down');
+  doPuzzle('p6');
+  doDoor('d_locked');
+  doItem('back_picture');
+  if (allOk) {
+    s = walkTo(s, (x, z) => zoneAt(x, z) === 'basement' && dist(x, z, FINAL_POINT.x, FINAL_POINT.z) <= 3.0);
+    if (!s) { allOk = false; detail = 'no path to final point'; }
+    else act({ type: 'finale', pos: { x: s.position.x, z: s.position.z, yaw: 0 } }, 'finale');
   }
-  check(allOk, '정상 진행: 로비→교실→미술실→과학실→교무실→화장실→지하실→동생→엔딩 전 단계 BFS 실제 이동+행동 성공', allOk ? `${seqLog.length}단계 완료` : detail);
-  check(allOk && s.clues.length === 7 && s.keys.length === 6 && s.doors.d_basement && s.flags.siblingMet && s.flags.endingSeen, '완주 후 상태: 단서 7 · 열쇠 6 · 지하실 문 열림 · 동생 만남 · 엔딩 기록');
-  check(reachedItems.length === 13, '13개 아이템 모두 실제 보행(BFS 경로 이동 + sync)으로 도달·획득 가능', `${reachedItems.length}/13`);
-  check(isWalkable(s.position.x, s.position.z, s) && zoneAt(s.position.x, s.position.z) === 'basement', '완주 후 최종 위치가 지하실 유효 좌표');
+  if (allOk) act({ type: 'ending' }, 'ending');
+  check(allOk, '정상 진행: 12구역·18아이템·9문·6퍼즐·계단·피날레·엔딩 전 단계 BFS 실제 이동 + 서버 규칙 성공', allOk ? `${stepsDone}단계 완료` : detail);
+  check(allOk && s.clues.length === CLUE_IDS.length && s.keys.length === KEY_IDS.length && PUZZLE_IDS.every((p) => s.puzzles[p].solved) && Object.keys(s.doors).length === DOORS.length && s.flags.finaleSeen && s.flags.endingSeen,
+    '완주 후 상태: 단서 11 · 열쇠 7 · 퍼즐 6개 해결 · 문 9개 열림 · 피날레 · 엔딩 기록');
+  check(allOk && zoneAt(s.position.x, s.position.z) === 'basement', '완주 후 최종 위치가 지하 창고(잠긴 방) 유효 좌표');
 }
+// puzzle wrong-answer behaviour
 {
-  // out-of-order & cheating attempts must fail
+  let s = createInitialState(); s.clues = ['toy', 'slipper']; s.keys = ['key_classroom']; s.doors.d_classroom = true; s.position = { x: -16, z: -4.5, yaw: 0 };
+  const r1 = applyAction(s, { type: 'p1swap', a: 0, b: 1, pos: s.position });
+  check(r1.ok && r1.state.puzzles.p1.solved === false, '퍼즐1: 잘못된 자리 바꾸기 1회는 미해결');
+  check(r1.ok && JSON.stringify(r1.state.puzzles.p1.order) === JSON.stringify([0, 3, 5, 2, 4, 1]), '퍼즐1: swap 결과 order 반영', JSON.stringify(r1.state.puzzles.p1.order));
+  s = createInitialState(); s.doors = { d_infirmary: true }; s.position = { x: -1.0, z: -8.6, yaw: 0 };
+  const r2 = applyAction(s, { type: 'puzzleCode', puzzle: 'p2', code: '123', pos: s.position });
+  check(r2.ok && r2.data === undefined && r2.event.solved === false && r2.event.wrong === true && r2.state.puzzles.p2.solved === false, '퍼즐2: 틀린 코드(123)는 해결되지 않음 + wrong 이벤트');
+  s = createInitialState(); s.doors = { d_science: true }; s.position = { x: 71.5, z: -5.0, yaw: 0 };
+  const r3a = applyAction(s, { type: 'puzzlePick', puzzle: 'p3', choice: 'moon', pos: s.position });
+  check(r3a.ok && r3a.event.wrong === true && r3a.state.puzzles.p3.input.length === 0, '퍼즐3: 순서 위반(달 먼저) → 입력 초기화');
+  let s3 = s;
+  for (const c of ['sun', 'moon', 'star']) s3 = applyAction(s3, { type: 'puzzlePick', puzzle: 'p3', choice: c, pos: s.position }).state;
+  check(s3.puzzles.p3.solved === true, '퍼즐3: 해 → 달 → 별 정답');
+  s = createInitialState(); s.doors = { d_library: true }; s.position = { x: 88, z: -3.5, yaw: 0 };
+  const r4 = applyAction(s, { type: 'puzzleShelf', shelf: 'high', pos: s.position });
+  check(r4.ok && r4.event.solved === false && r4.event.noise === true && r4.state.puzzles.p4.solved === false, '퍼즐4: 틀린 책장 → 미해결 + 소음(사서 유인)');
+  s = createInitialState(); s.doors = { d_music: true }; s.position = { x: 154, z: -4.0, yaw: 0 };
+  const r5 = applyAction(s, { type: 'puzzlePick', puzzle: 'p5', choice: 'piano', pos: s.position });
+  check(r5.ok && r5.event.input.length === 1 && !r5.state.puzzles.p5.solved, '퍼즐5: 첫 음(피아노) 입력');
+  const r5w = applyAction(r5.state, { type: 'puzzlePick', puzzle: 'p5', choice: 'musicbox', pos: s.position });
+  check(r5w.ok && r5w.event.wrong === true && r5w.state.puzzles.p5.input.length === 0, '퍼즐5: 순서 위반 → 입력 초기화');
+  s = createInitialState(); s.doors = { d_locked: true }; s.position = { x: 243.4, z: -3.2, yaw: 0 };
+  const r6 = applyAction(s, { type: 'puzzleCode', puzzle: 'p6', code: '1111', pos: s.position });
+  check(r6.ok && r6.event.wrong === true && r6.state.puzzles.p6.solved === false, '퍼즐6: 틀린 4자리 암호는 미해결');
+}
+
+// anti-cheat & invalid actions
+{
   const base = createInitialState();
   const ok = (r) => r && r.ok === false;
-  check(ok(applyAction(base, { type: 'pickup', id: 'diary1', pos: { x: 3.4, z: 1.45 } })), '단서 순서 위반: 신발 없이 그림일기 1장 습득 차단');
-  check(ok(applyAction(base, { type: 'pickup', id: 'doll', pos: { x: -12.8, z: -5.6 } })), '구역 잠금 우회: 교실 문 안 열고 인형 습득 차단');
-  check(ok(applyAction(base, { type: 'pickup', id: 'shoe', pos: { x: 0, z: 0 } })), '구역 불일치: 복도에서 로비 신발 습득 차단');
-  check(ok(applyAction(base, { type: 'pickup', id: 'shoe', pos: { x: -3.7, z: 4.6 } })), '장애물 내부 좌표(신발장)에서 습득 차단');
-  check(ok(applyAction(base, { type: 'pickup', id: 'shoe', pos: { x: 3.5, z: 7.0 } })), '거리 초과: 멀리서 신발 습득 차단');
+  check(ok(applyAction(base, { type: 'pickup', id: 'key_classroom', pos: { x: -2.8, z: 5.3 } })), '단서 순서 위반: 실내화 없이 1학년 교실 열쇠 습득 차단');
+  check(ok(applyAction(base, { type: 'pickup', id: 'child_drawing', pos: { x: 4.4, z: -8.4 } })), '구역 잠금 우회: 보건실 문 안 열고 그림 습득 차단');
+  check(ok(applyAction(base, { type: 'pickup', id: 'toy', pos: { x: 0, z: 0 } })), '구역 불일치: 복도에서 현관 장난감 습득 차단');
+  check(ok(applyAction(base, { type: 'pickup', id: 'toy', pos: { x: -3.7, z: 4.2 } })), '장애물 내부 좌표(신발장)에서 습득 차단');
+  check(ok(applyAction(base, { type: 'pickup', id: 'toy', pos: { x: 3.5, z: 7.2 } })), '거리 초과: 멀리서 장난감 습득 차단');
   check(ok(applyAction(base, { type: 'openDoor', id: 'd_classroom', pos: { x: -16, z: 0 } })), '열쇠 없이 1학년 교실 문 열기 차단');
+  check(ok(applyAction(base, { type: 'openDoor', id: 'd_locked', pos: { x: 243.4, z: -3.2 } })), '퍼즐 없이 잠긴 방 문 열기 차단');
+  check(ok(applyAction(base, { type: 'stairs', id: 's_1f_2f_up', pos: { x: 15.4, z: 0.9 } })), '열쇠 없이 2층 계단 이동 차단');
+  check(ok(applyAction(base, { type: 'stairs', id: 's_1f_2f_up', pos: { x: 0, z: 0 } })), '계단에서 먼 위치로 이동 차단');
   check(ok(applyAction(base, { type: 'sync', pos: { x: -16, z: -6 } })), '서버 sync: 잠긴 교실 좌표로 이동 차단');
-  check(ok(applyAction(base, { type: 'sync', pos: { x: -16, z: -1.6 } })), '서버 sync: 벽 내부 좌표 차단');
-  check(ok(applyAction(base, { type: 'sync', pos: { x: 27, z: -2 } })), '서버 sync: 지하실 무단 진입 차단');
-  check(ok(applyAction(base, { type: 'sibling', pos: { x: 26.5, z: -2.2 } })), '동생 조우: 단서·지하실 문 없이 차단');
-  check(ok(applyAction(base, { type: 'ending' })), '엔딩: 동생 조우 없이 차단');
-  // with key but missing clue → NEED_CLUE on door
-  let s = createInitialState();
-  s.keys = ['key_classroom'];
-  check(ok(applyAction(s, { type: 'openDoor', id: 'd_classroom', pos: { x: -16, z: 0 } })), '열쇠는 있지만 선행 단서 부족 시 문 열기 차단');
-  // too far from door
-  s = createInitialState(); s.keys = ['key_classroom']; s.clues = ['shoe', 'diary1'];
+  check(ok(applyAction(base, { type: 'sync', pos: { x: -16, z: 2.0 } })), '서버 sync: 벽 내부 좌표 차단');
+  check(ok(applyAction(base, { type: 'sync', pos: { x: 245, z: -3 } })), '서버 sync: 지하 잠긴 방 무단 진입 차단');
+  check(ok(applyAction(base, { type: 'sync', pos: { x: 70, z: 0 } })), '서버 sync: 2층 구역 무단 진입 차단');
+  check(ok(applyAction(base, { type: 'p1swap', a: 0, b: 1, pos: { x: 0, z: 0 } })), '퍼즐1: 교실 밖에서 책상 옮기기 차단');
+  check(ok(applyAction(base, { type: 'puzzlePick', puzzle: 'p3', choice: 'sun', pos: { x: 0, z: 0 } })), '퍼즐3: 과학실 밖에서 조작 차단');
+  check(ok(applyAction(base, { type: 'puzzleCode', puzzle: 'p2', code: '321', pos: { x: 0, z: 0 } })), '퍼즐2: 보건실 밖에서 자물쇠 조작 차단');
+  check(ok(applyAction(base, { type: 'puzzleShelf', shelf: 'low', pos: { x: 0, z: 0 } })), '퍼즐4: 도서관 밖에서 책장 조작 차단');
+  check(ok(applyAction(base, { type: 'finale', pos: { x: 0, z: 0 } })), '피날레: 조건(퍼즐·문·그림) 없이 차단');
+  check(ok(applyAction(base, { type: 'ending' })), '엔딩: 피날레 없이 차단');
+  // with key but missing prereq clue → NEED_CLUE on door
+  let s = createInitialState(); s.keys = ['key_classroom'];
+  const rClue = applyAction(s, { type: 'openDoor', id: 'd_classroom', pos: { x: -16, z: 0 } });
+  check(ok(rClue) && rClue.code === 'NEED_CLUE', '열쇠는 있지만 선행 단서 부족 시 문 열기 차단 (NEED_CLUE)', rClue.code);
+  s = createInitialState(); s.keys = ['key_classroom']; s.clues = ['toy', 'slipper'];
   const rFar = applyAction(s, { type: 'openDoor', id: 'd_classroom', pos: { x: 10, z: 0 } });
   check(ok(rFar) && rFar.code === 'TOO_FAR', '문에서 먼 위치로 문 열기 차단 (TOO_FAR)', rFar.code);
-  const rLockedClue = applyAction(s, { type: 'pickup', id: 'key_art', pos: { x: -16, z: -7.7 } });
-  check(ok(rLockedClue), '인형 없이 미술실 열쇠 습득 차단');
-  // sync jump limit (from west end of corridor to east end ≈ 38.5m in one call)
-  s = createInitialState();
-  s.position = { x: -19.0, z: 0, yaw: 0 };
+  // missing puzzle requirement
+  s = createInitialState(); s.keys = ['key_office']; s.clues = ['toy', 'slipper']; s.doors.d_classroom = true;
+  const rPz = applyAction(s, { type: 'openDoor', id: 'd_office', pos: { x: -7, z: 0 } });
+  check(ok(rPz) && rPz.code === 'NEED_PUZZLE', '퍼즐1 미해결 시 교무실 문 열기 차단 (NEED_PUZZLE)', rPz.code);
+  // item needing puzzle
+  s = createInitialState(); s.doors.d_classroom = true; s.clues = ['toy', 'slipper', 'signboard']; s.position = { x: -16, z: -7.5, yaw: 0 };
+  const rNoPz = applyAction(s, { type: 'pickup', id: 'key_office', pos: { x: -16, z: -7.3 } });
+  check(ok(rNoPz) && rNoPz.code === 'NEED_PUZZLE', '퍼즐1 미해결 시 교무실 열쇠 습득 차단 (NEED_PUZZLE)', rNoPz.code);
+  // stairs requires key
+  s = createInitialState(); s.keys = ['key_2f'];
+  s.position = { x: 15.4, z: 0.9, yaw: 0 };
+  const rSt = applyAction(s, { type: 'stairs', id: 's_1f_2f_up', pos: { x: 15.4, z: 0.9 } });
+  check(rSt.ok && rSt.state.position.x === 62.0 && rSt.state.zone === 'corridor2' && rSt.state.checkpoint.x === 62.0, '계단 이동: 1F→2F 순간이동 + 체크포인트 갱신', JSON.stringify(rSt.state.position));
+  // sync jump limit
+  s = createInitialState(); s.position = { x: -19.0, z: 0, yaw: 0 };
   const rJump = applyAction(s, { type: 'sync', pos: { x: 19.5, z: 0 } });
   check(ok(rJump) && rJump.code === 'INVALID_POSITION', '서버 sync: 한 번에 25m 초과 이동 점프 차단', rJump.code);
   // duplicate pickup
-  s = createInitialState();
-  s.clues = ['shoe'];
-  const rDup = applyAction(s, { type: 'pickup', id: 'shoe', pos: { x: -2.8, z: 4.6 } });
+  s = createInitialState(); s.clues = ['toy'];
+  const rDup = applyAction(s, { type: 'pickup', id: 'toy', pos: { x: -2.3, z: 4.2 } });
   check(ok(rDup) && rDup.code === 'ALREADY', '이미 습득한 단서 재습득 차단', rDup.code);
-  // respawn to checkpoint
+  // respawn
   s = createInitialState(); s.position = { x: 3, z: 0, yaw: 0 }; s.mental = 100;
   const rRes = applyAction(s, { type: 'respawn' });
   check(rRes.ok && rRes.state.mental === 65 && rRes.state.position.x === START.x && rRes.state.checkpoint.z === START.z, '체크포인트 리스폰: 위치 복원 + 정신력 -35');
-  // state is immutable (pure reducer)
+  // immutability
   const before = JSON.stringify(base);
-  applyAction(base, { type: 'pickup', id: 'shoe', pos: { x: -2.8, z: 4.6 } });
+  applyAction(base, { type: 'pickup', id: 'toy', pos: { x: -2.3, z: 4.2 } });
   check(JSON.stringify(base) === before, 'applyAction은 원본 상태를 변형하지 않음(순수 함수)');
+  // legacy v1 save normalization → clean v2 initial state
+  const legacy = normalizeState({ v: 1, clues: ['shoe'], keys: ['key_basement'], doors: { d_basement: true } });
+  check(legacy.v === 2 && legacy.clues.length === 0 && legacy.keys.length === 0 && Object.keys(legacy.puzzles).length === 6, 'v1 세이브는 v2 초기 상태로 안전 정규화');
 }
 
 // ================================================================== E. server API + Neon isolated schema
@@ -340,8 +498,7 @@ if (!DB_URL) {
       const { Pool, neonConfig } = await import('@neondatabase/serverless');
       const ws = await import('ws');
       neonConfig.webSocketConstructor = ws.WebSocket || ws.default?.WebSocket;
-      const u = new URL(DB_URL);
-      u.searchParams.delete('channel_binding'); u.searchParams.delete('sslmode');
+      const u = new URL(DB_URL); u.searchParams.delete('channel_binding'); u.searchParams.delete('sslmode');
       adminPool = new Pool({ connectionString: u.toString() });
     }
     return adminPool.query(sql);
@@ -356,106 +513,148 @@ if (!DB_URL) {
       stdio: ['ignore', 'pipe', 'pipe']
     });
     let logs = '';
-    child.stdout.on('data', (d) => { logs += d.toString(); });
-    child.stderr.on('data', (d) => { logs += d.toString(); });
+    child.stdout.on('data', (d) => { logs += d.toString(); }); child.stderr.on('data', (d) => { logs += d.toString(); });
     const base = `http://127.0.0.1:${port}`;
     async function jf(method, p, body) {
       const res = await fetch(base + p, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
       let data = null; try { data = await res.json(); } catch (_) {}
       return { status: res.status, data };
     }
-    // wait for health
     let health = null;
-    for (let i = 0; i < 40; i++) {
-      try { const r = await jf('GET', '/api/health'); if (r.status === 200) { health = r.data; break; } } catch (_) {}
-      await new Promise((r) => setTimeout(r, 500));
-    }
+    for (let i = 0; i < 40; i++) { try { const r = await jf('GET', '/api/health'); if (r.status === 200) { health = r.data; break; } } catch (_) {} await new Promise((r) => setTimeout(r, 500)); }
     check(!!health && health.ok === true && health.db.connected === true, '서버 기동 + /api/health 200 + db.connected=true', health ? JSON.stringify({ v: health.version, db: health.db, content: health.content }) : logs.slice(0, 300));
-    check(health && health.service === 'night-school-horror' && health.content && health.content.zones === 8 && health.content.ghosts === 5 && health.content.clues === 7, '/api/health 콘텐츠 메타: 구역 8 · 귀신 5 · 단서 7 · 열쇠 6 · 문 6');
+    const ct = health && health.content || {};
+    check(health && health.service === 'night-school-horror' && health.version === '2.0.0' && health.title === '없는 아이' && ct.zones === 12 && ct.chapters === 5 && ct.ghosts === 8 && ct.puzzles === 6 && ct.clues === 11 && ct.keys === 7 && ct.items === 18 && ct.doors === 9, '/api/health v2.0.0 콘텐츠 메타: 구역 12 · 챕터 5 · 귀신 8 · 퍼즐 6 · 단서 11 · 열쇠 7 · 아이템 18 · 문 9');
 
     const sess = await jf('POST', '/api/session', {});
     check(sess.status === 201 && /^[a-f0-9]{32}$/.test(sess.data.token) && /^[A-Z2-9]{8}$/.test(sess.data.code), 'POST /api/session: 새 세이브(토큰 32hex + 8자리 코드) 생성', sess.data && sess.data.code);
     const token = sess.data.token;
     const act = (action) => jf('POST', `/api/session/${token}/action`, action);
 
-    // rejected cheat attempts via HTTP
-    let r = await act({ type: 'pickup', id: 'diary1', pos: { x: 3.4, z: 1.45 } });
+    let r = await act({ type: 'pickup', id: 'key_classroom', pos: { x: -2.8, z: 5.3 } });
     check(r.status === 409 && r.data.code === 'NEED_CLUE', 'HTTP: 순서 위반 습득 409 NEED_CLUE', `${r.status} ${r.data && r.data.code}`);
-    r = await act({ type: 'pickup', id: 'doll', pos: { x: -12.8, z: -5.6 } });
-    check((r.status === 422 || r.status === 409) && !r.data.ok, 'HTTP: 잠긴 교실 좌표로 인형 습득 차단', `${r.status} ${r.data && r.data.code}`);
+    r = await act({ type: 'pickup', id: 'child_drawing', pos: { x: 4.4, z: -8.4 } });
+    check((r.status === 422 || r.status === 409) && !r.data.ok, 'HTTP: 잠긴 보건실 좌표로 그림 습득 차단', `${r.status} ${r.data && r.data.code}`);
     r = await act({ type: 'openDoor', id: 'd_classroom', pos: { x: -16, z: 0 } });
     check(r.status === 409 && r.data.code === 'NEED_KEY', 'HTTP: 열쇠 없이 문 열기 409 NEED_KEY', `${r.status} ${r.data && r.data.code}`);
     r = await act({ type: 'sync', pos: { x: -16, z: -6 } });
     check(r.status === 422 && r.data.code === 'INVALID_POSITION' && r.data.state, 'HTTP: 잠긴 구역으로 sync 422 INVALID_POSITION + 권위 상태 반환', `${r.status} ${r.data && r.data.code}`);
     r = await act({ type: 'ending' });
-    check(r.status === 409 && r.data.code === 'LOCKED', 'HTTP: 동생 조우 없이 엔딩 409 LOCKED', `${r.status} ${r.data && r.data.code}`);
+    check(r.status === 409 && r.data.code === 'LOCKED', 'HTTP: 피날레 없이 엔딩 409 LOCKED', `${r.status} ${r.data && r.data.code}`);
+    r = await act({ type: 'stairs', id: 's_1f_2f_up', pos: { x: 15.4, z: 0.9 } });
+    check(r.status === 409 && r.data.code === 'NEED_KEY', 'HTTP: 열쇠 없이 계단 이동 409 NEED_KEY', `${r.status} ${r.data && r.data.code}`);
 
-    // full playthrough over HTTP (positions computed with local BFS on server-returned state)
+    // full HTTP playthrough
     let s = normalizeState(sess.data.state);
-    const steps = ['shoe', 'diary1', 'key_classroom', 'd_classroom', 'doll', 'key_art', 'd_art', 'diary2', 'key_science', 'd_science', 'flashlight', 'key_office', 'd_office', 'diary3', 'key_bathroom', 'd_bathroom', 'ribbon', 'key_basement', 'd_basement', 'sibling', 'ending'];
     let okAll = true, errAt = '';
-    for (const stId of steps) {
-      let tgt;
-      if (ITEM_MAP[stId]) {
-        const it = ITEM_MAP[stId];
-        const pathPts = findPath(s, s.position || { x: s.position?.x ?? START.x, z: s.position?.z ?? START.z }, (x, z) => zoneAt(x, z) === it.zone && dist(x, z, it.pos[0], it.pos[1]) <= 2.2);
-        if (!pathPts) { okAll = false; errAt = 'no path ' + stId; break; }
-        // walk with sync hops
-        let last = { x: s.position.x, z: s.position.z };
-        for (let i = 0; i < pathPts.length; i += 60) { const p = pathPts[i]; const rr = await act({ type: 'sync', pos: { x: p.x, z: p.z, yaw: 0 }, mental: s.mental, playSeconds: s.playSeconds }); if (!rr.data.ok) { okAll = false; errAt = 'sync ' + stId + ' ' + rr.data.code + ' @' + p.x.toFixed(2) + ',' + p.z.toFixed(2); break; } s = rr.data.state; }
-        if (!okAll) break;
-        const end = pathPts[pathPts.length - 1];
+    async function walkHttp(pred) {
+      const pathPts = findPath(s, s.position, pred);
+      if (!pathPts) { okAll = false; errAt = 'no path'; return false; }
+      let last = { x: s.position.x, z: s.position.z };
+      for (let i = 0; i < pathPts.length; i++) {
+        const p = pathPts[i];
+        if (dist(last.x, last.z, p.x, p.z) < 8 && i < pathPts.length - 1) continue;
+        const rr = await act({ type: 'sync', pos: { x: p.x, z: p.z, yaw: 0 }, mental: s.mental, playSeconds: s.playSeconds });
+        if (!rr.data.ok) { okAll = false; errAt = `sync ${rr.status} ${rr.data.code} @${p.x.toFixed(2)},${p.z.toFixed(2)}`; return false; }
+        s = rr.data.state; last = p;
+      }
+      const end = pathPts[pathPts.length - 1];
+      if (dist(last.x, last.z, end.x, end.z) > 0.02) {
         const rr = await act({ type: 'sync', pos: { x: end.x, z: end.z, yaw: 0 }, mental: s.mental, playSeconds: s.playSeconds });
-        if (!rr.data.ok) { okAll = false; errAt = 'sync end ' + stId + ' ' + rr.data.code; break; } s = rr.data.state;
-        const rp = await act({ type: 'pickup', id: stId, pos: { x: end.x, z: end.z, yaw: 0 } });
-        if (!rp.data.ok) { okAll = false; errAt = `pickup ${stId}: ${rp.status} ${rp.data.code} ${rp.data.message}`; break; }
-        s = rp.data.state;
-      } else if (stId === 'sibling') {
-        const pathPts = findPath(s, s.position, (x, z) => zoneAt(x, z) === 'basement' && dist(x, z, FINAL_POINT.x, FINAL_POINT.z) <= 3.0);
-        if (!pathPts) { okAll = false; errAt = 'no path sibling'; break; }
-        for (let i = 0; i < pathPts.length; i += 60) { const p = pathPts[i]; const rr = await act({ type: 'sync', pos: { x: p.x, z: p.z, yaw: 0 }, mental: s.mental, playSeconds: s.playSeconds }); if (!rr.data.ok) { okAll = false; errAt = 'sync sibling ' + rr.data.code; break; } s = rr.data.state; }
-        if (!okAll) break;
-        const end = pathPts[pathPts.length - 1];
-        const rr = await act({ type: 'sync', pos: { x: end.x, z: end.z, yaw: 0 }, mental: s.mental, playSeconds: s.playSeconds });
-        if (!rr.data.ok) { okAll = false; errAt = 'sync sibling end ' + rr.data.code; break; } s = rr.data.state;
-        const rs = await act({ type: 'sibling', pos: { x: end.x, z: end.z, yaw: 0 } });
-        if (!rs.data.ok) { okAll = false; errAt = 'sibling: ' + rs.data.code; break; }
-        s = rs.data.state;
-      } else if (stId !== 'ending') {
-        const door = DOORS.find((d) => d.id === stId);
-        if (!door) { okAll = false; errAt = 'unknown step ' + stId; break; }
-        const pathPts = findPath(s, s.position, (x, z) => dist(x, z, door.center[0], door.center[1]) <= 2.3 && isZoneAccessible(zoneAt(x, z), s));
-        if (!pathPts) { okAll = false; errAt = 'no path door ' + stId; break; }
-        let last = { x: s.position.x, z: s.position.z };
-        for (let i = 0; i < pathPts.length; i += 60) { const p = pathPts[i]; const rr = await act({ type: 'sync', pos: { x: p.x, z: p.z, yaw: 0 }, mental: s.mental, playSeconds: s.playSeconds }); if (!rr.data.ok) { okAll = false; errAt = 'sync door ' + stId + ' ' + rr.data.code; break; } s = rr.data.state; }
-        if (!okAll) break;
-        const end = pathPts[pathPts.length - 1];
-        const rr = await act({ type: 'sync', pos: { x: end.x, z: end.z, yaw: 0 }, mental: s.mental, playSeconds: s.playSeconds });
-        if (!rr.data.ok) { okAll = false; errAt = 'sync door end ' + stId; break; } s = rr.data.state;
-        const rd = await act({ type: 'openDoor', id: stId, pos: { x: end.x, z: end.z, yaw: 0 } });
-        if (!rd.data.ok) { okAll = false; errAt = `openDoor ${stId}: ${rd.status} ${rd.data.code} ${rd.data.message}`; break; }
-        s = rd.data.state;
-      } else {
-        const rend = await act({ type: 'ending' });
-        if (!rend.data.ok) { okAll = false; errAt = 'ending: ' + rend.data.code; break; }
-        s = rend.data.state;
+        if (!rr.data.ok) { okAll = false; errAt = `sync end ${rr.data.code}`; return false; }
+        s = rr.data.state;
+      }
+      return true;
+    }
+    async function httpItem(id) {
+      const it = ITEM_MAP[id];
+      if (!await walkHttp((x, z) => zoneAt(x, z) === it.zone && dist(x, z, it.pos[0], it.pos[1]) <= 2.2)) { errAt = errAt || 'walk ' + id; return; }
+      const rr = await act({ type: 'pickup', id, pos: { x: s.position.x, z: s.position.z, yaw: 0 } });
+      if (!rr.data.ok) { okAll = false; errAt = `pickup ${id}: ${rr.status} ${rr.data.code} ${rr.data.message}`; return; }
+      s = rr.data.state;
+    }
+    async function httpDoor(id) {
+      const d = DOORS.find((x) => x.id === id);
+      if (!await walkHttp((x, z) => dist(x, z, d.center[0], d.center[1]) <= 2.3 && isZoneAccessible(zoneAt(x, z), s))) { errAt = errAt || 'walk door ' + id; return; }
+      const rr = await act({ type: 'openDoor', id, pos: { x: s.position.x, z: s.position.z, yaw: 0 } });
+      if (!rr.data.ok) { okAll = false; errAt = `openDoor ${id}: ${rr.status} ${rr.data.code} ${rr.data.message}`; return; }
+      s = rr.data.state;
+    }
+    async function httpStairs(id) {
+      const stt = STAIRS.find((x) => x.id === id);
+      if (!await walkHttp((x, z) => zoneAt(x, z) === stt.fromZone && dist(x, z, stt.pos[0], stt.pos[1]) <= 2.2)) { errAt = errAt || 'walk stairs ' + id; return; }
+      const rr = await act({ type: 'stairs', id, pos: { x: s.position.x, z: s.position.z, yaw: 0 } });
+      if (!rr.data.ok) { okAll = false; errAt = `stairs ${id}: ${rr.status} ${rr.data.code} ${rr.data.message}`; return; }
+      s = rr.data.state;
+    }
+    async function httpPuzzle(pid) {
+      if (pid === 'p1') {
+        for (const [a, b] of PUZZLE_ACTIONS.p1) {
+          const sp = SPOT_FOR.p1(a);
+          if (!okAll) return;
+          if (!await walkHttp((x, z) => zoneAt(x, z) === 'classroom' && x < -12.5 && z < -2.5 && dist(x, z, sp.pos[0], sp.pos[1]) <= 2.0)) return;
+          const rr = await act({ type: 'p1swap', a, b, pos: { x: s.position.x, z: s.position.z, yaw: 0 } });
+          if (!rr.data.ok) { okAll = false; errAt = `p1swap ${a},${b}: ${rr.data.code}`; return; }
+          s = rr.data.state;
+        }
+      } else if (pid === 'p2' || pid === 'p6') {
+        const sp = SPOT_FOR[pid]();
+        if (!await walkHttp((x, z) => zoneAt(x, z) === sp.zone && dist(x, z, sp.pos[0], sp.pos[1]) <= sp.radius - 0.25)) return;
+        const rr = await act({ type: 'puzzleCode', puzzle: pid, code: PUZZLE_ACTIONS[pid], pos: { x: s.position.x, z: s.position.z, yaw: 0 } });
+        if (!rr.data.ok || !rr.data.event.solved) { okAll = false; errAt = `puzzle ${pid}: ${rr.status} ${rr.data.code} ${JSON.stringify(rr.data.event)}`; return; }
+        s = rr.data.state;
+      } else if (pid === 'p3' || pid === 'p5') {
+        for (const c of PUZZLE_ACTIONS[pid]) {
+          const sp = SPOT_FOR[pid](c);
+          if (!await walkHttp((x, z) => zoneAt(x, z) === sp.zone && dist(x, z, sp.pos[0], sp.pos[1]) <= sp.radius - 0.25)) return;
+          const rr = await act({ type: 'puzzlePick', puzzle: pid, choice: c, pos: { x: s.position.x, z: s.position.z, yaw: 0 } });
+          if (!rr.data.ok) { okAll = false; errAt = `puzzle ${pid}:${c}: ${rr.data.code}`; return; }
+          s = rr.data.state;
+        }
+        if (!s.puzzles[pid].solved) { okAll = false; errAt = `puzzle ${pid} not solved`; return; }
+      } else if (pid === 'p4') {
+        const sp = SPOT_FOR.p4();
+        if (!await walkHttp((x, z) => zoneAt(x, z) === sp.zone && dist(x, z, sp.pos[0], sp.pos[1]) <= sp.radius - 0.25)) return;
+        const rr = await act({ type: 'puzzleShelf', shelf: 'low', pos: { x: s.position.x, z: s.position.z, yaw: 0 } });
+        if (!rr.data.ok || !rr.data.event.solved) { okAll = false; errAt = `puzzle p4: ${rr.data.code}`; return; }
+        s = rr.data.state;
       }
     }
-    check(okAll, 'HTTP 전체 완주: 21단계 (단서 13 + 문 6 + 동생 + 엔딩) 모두 성공', okAll ? `code=${sess.data.code}` : errAt);
-    check(okAll && s.clues.length === 7 && s.keys.length === 6 && s.flags.endingSeen === true && s.flags.siblingMet === true, 'HTTP 완주 후 상태: 단서 7/열쇠 6/동생/엔딩 플래그');
+    const seq = [
+      ['item', 'toy'], ['item', 'slipper'], ['item', 'signboard'], ['item', 'key_classroom'], ['door', 'd_classroom'], ['puzzle', 'p1'], ['item', 'key_office'], ['door', 'd_office'],
+      ['item', 'student_record'], ['item', 'key_infirmary'], ['door', 'd_infirmary'], ['item', 'child_drawing'], ['puzzle', 'p2'], ['item', 'key_bathroom'], ['door', 'd_bathroom'], ['item', 'key_2f'],
+      ['stairs', 's_1f_2f_up'], ['item', 'note_dark'], ['door', 'd_science'], ['puzzle', 'p3'], ['item', 'recorder'], ['door', 'd_library'], ['puzzle', 'p4'], ['item', 'old_letter'], ['item', 'key_3f'],
+      ['stairs', 's_2f_3f_up'], ['door', 'd_music'], ['puzzle', 'p5'], ['item', 'tape'], ['door', 'd_broadcast'], ['item', 'student_list'], ['item', 'key_basement'],
+      ['stairs', 's_3f_2f_down'], ['stairs', 's_2f_1f_down'], ['stairs', 's_1f_b1_down'], ['puzzle', 'p6'], ['door', 'd_locked'], ['item', 'back_picture']
+    ];
+    for (const [kind, id] of seq) {
+      if (!okAll) break;
+      if (kind === 'item') await httpItem(id);
+      else if (kind === 'door') await httpDoor(id);
+      else if (kind === 'stairs') await httpStairs(id);
+      else if (kind === 'puzzle') await httpPuzzle(id);
+    }
+    if (okAll) {
+      if (await walkHttp((x, z) => zoneAt(x, z) === 'basement' && dist(x, z, FINAL_POINT.x, FINAL_POINT.z) <= 3.2)) {
+        const rf = await act({ type: 'finale', pos: { x: s.position.x, z: s.position.z, yaw: 0 } });
+        if (!rf.data.ok) { okAll = false; errAt = 'finale: ' + rf.data.code; } else s = rf.data.state;
+      } else { okAll = false; errAt = errAt || 'walk finale'; }
+    }
+    if (okAll) { const rend = await act({ type: 'ending' }); if (!rend.data.ok) { okAll = false; errAt = 'ending: ' + rend.data.code; } else s = rend.data.state; }
+    check(okAll, 'HTTP 전체 완주: 아이템 18 · 문 9 · 퍼즐 6 · 계단 6 · 피날레 · 엔딩 단계 모두 성공', okAll ? `code=${sess.data.code}` : errAt);
+    check(okAll && s.clues.length === 11 && s.keys.length === 7 && s.flags.endingSeen === true && s.flags.finaleSeen === true && PUZZLE_IDS.every((p) => s.puzzles[p].solved), 'HTTP 완주 후 상태: 단서 11 / 열쇠 7 / 퍼즐 6 / 피날레 / 엔딩 플래그');
 
     const back = await jf('GET', `/api/session/${token}`);
-    check(back.status === 200 && back.data.state.flags.endingSeen === true && back.data.code === sess.data.code && back.data.state.clues.length === 7, '세이브 영속: GET /api/session/:token 으로 완료 상태·코드 복원');
+    check(back.status === 200 && back.data.state.flags.endingSeen === true && back.data.code === sess.data.code && back.data.state.clues.length === 11 && back.data.state.puzzles.p6.solved === true, '세이브 영속: GET /api/session/:token 으로 완료 상태·퍼즐·코드 복원');
     const stats = await jf('GET', '/api/stats');
-    check(stats.status === 200 && stats.data.stats.endings >= 1 && stats.data.stats.clues_collected >= 13 && stats.data.stats.rejected_actions >= 5, 'DB 집계: 엔딩 기록 ≥1 · 단서 로그 ≥13 · 차단된 액션 ≥5', JSON.stringify(stats.data.stats));
+    check(stats.status === 200 && stats.data.stats.endings >= 1 && stats.data.stats.clues_collected >= 18 && stats.data.stats.rejected_actions >= 5, 'DB 집계: 엔딩 기록 ≥1 · 단서 로그 ≥18 · 차단된 액션 ≥5', JSON.stringify(stats.data.stats));
     const endingRows = await neonQuery(`SELECT ending_id, ending_title, clue_count FROM "${schema}".horror_endings`);
-    check(endingRows.rows.length === 1 && endingRows.rows[0].ending_id === 'ending_not_exist' && endingRows.rows[0].clue_count === 7, 'Neon horror_endings 테이블에 반전 엔딩 기록 저장', JSON.stringify(endingRows.rows[0]));
+    check(endingRows.rows.length === 1 && endingRows.rows[0].ending_id === 'ending_missing_child' && endingRows.rows[0].clue_count === 11, 'Neon horror_endings 테이블에 결말 기록 저장(ending_missing_child, 단서 11)', JSON.stringify(endingRows.rows[0]));
     const clueRows = await neonQuery(`SELECT COUNT(*)::int AS n FROM "${schema}".horror_clue_logs`);
-    check(clueRows.rows[0].n === 13, 'Neon horror_clue_logs 테이블에 단서·열쇠 13건 로그', String(clueRows.rows[0].n));
+    check(clueRows.rows[0].n === 18, 'Neon horror_clue_logs 테이블에 단서·열쇠 18건 로그', String(clueRows.rows[0].n));
     const saveRows = await neonQuery(`SELECT COUNT(*)::int AS n, MAX(step_count) AS max_steps FROM "${schema}".horror_saves`);
-    check(saveRows.rows[0].n === 1 && saveRows.rows[0].max_steps >= 40, 'Neon horror_saves 테이블: 세이브 1건 · 단계 기록 누적', JSON.stringify(saveRows.rows[0]));
+    check(saveRows.rows[0].n === 1 && saveRows.rows[0].max_steps >= 60, 'Neon horror_saves 테이블: 세이브 1건 · 단계 기록 누적', JSON.stringify(saveRows.rows[0]));
 
-    // bad token / not found
     const bad = await jf('GET', '/api/session/deadbeef');
     check(bad.status === 400, '잘못된 토큰 400 거부');
     const nf = await jf('GET', '/api/session/' + 'a'.repeat(32));
@@ -463,18 +662,19 @@ if (!DB_URL) {
     const nfAction = await jf('POST', '/api/session/' + 'b'.repeat(32) + '/action', { type: 'sync', pos: { x: 0, z: 0 } });
     check(nfAction.status === 404, '없는 세션 액션 404');
 
-    // static assets served (three vendored locally, no CDN)
     const idx = await fetch(base + '/');
     const html = await idx.text();
-    check(idx.status === 200 && html.includes('어둠의 학교') && html.includes('./js/game.js'), '정적 페이지 서빙 (index.html)');
+    check(idx.status === 200 && html.includes('없는 아이') && html.includes('./js/game.js'), '정적 페이지 서빙 (index.html 《없는 아이》)');
     const threeRes = await fetch(base + '/vendor/three.module.min.js');
     check(threeRes.status === 200 && (await threeRes.text()).length > 100000, 'Three.js r169 로컬 번들 서빙 (CDN 없음)');
     const rulesRes = await fetch(base + '/js/worldData.js');
-    check(rulesRes.status === 200 && (await rulesRes.text()).includes('export function applyAction'), '공유 규칙 모듈(worldData.js) 서빙');
+    const rulesTxt = await rulesRes.text();
+    check(rulesRes.status === 200 && rulesTxt.includes('export function applyAction') && rulesTxt.includes("version: '2.0.0'"), '공유 규칙 모듈(worldData.js v2.0.0) 서빙');
+    const iconsRes = await fetch(base + '/js/icons.js');
+    check(iconsRes.status === 200 && (await iconsRes.text()).includes('ICONS'), '커스텀 SVG 아이콘 모듈(icons.js) 서빙');
 
     child.kill('SIGTERM');
     await new Promise((r) => setTimeout(r, 600));
-    // cleanup isolated schema
     await neonQuery(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
     const pubAfter = (await neonQuery(`SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY table_name`)).rows.map((r) => r.table_name);
     check(pubAfter.every((t) => t.startsWith('horror_')), '프로덕션 public 스키마에는 이 프로젝트 전용 horror_* 테이블만 존재', pubAfter.join(',') || '(없음)');
