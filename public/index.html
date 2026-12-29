@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#04070c" />
+  <title>어둠의 학교 — 3D 1인칭 공포 게임</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%2304070c'/%3E%3Ccircle cx='16' cy='14' r='7' fill='%239fd8ff'/%3E%3Crect x='9' y='19' width='14' height='9' fill='%239fd8ff'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+  <canvas id="game-canvas"></canvas>
+  <div id="look-zone"></div>
+  <div id="vignette"></div>
+  <div id="danger-vignette"></div>
+
+  <!-- ============ TITLE ============ -->
+  <div id="screen-title" class="screen">
+    <div class="title-wrap">
+      <div class="title-kicker">3D 1인칭 학교 공포 게임</div>
+      <h1>어둠의 학교</h1>
+      <div class="title-sub">THE DARK SCHOOL</div>
+      <p class="title-desc">
+        그날 밤, 세 살 동생이 어두운 학교 안으로 사라졌다.<br />
+        남아 있는 것은 일곱 개의 단서와 — 어둠 속의 무언가.
+      </p>
+      <div class="title-actions">
+        <button id="btn-start" class="btn primary">게임 시작</button>
+        <button id="btn-resume" class="btn" disabled>이어하기</button>
+        <button id="btn-title-mute" class="btn ghost">소리 끄기</button>
+      </div>
+      <div id="resume-info" class="resume-info"></div>
+      <div class="title-controls">
+        <div><span class="k">이동</span> W A S D · 좌측 조이스틱</div>
+        <div><span class="k">시점</span> 마우스 · 우측 화면 드래그</div>
+        <div><span class="k">달리기</span> Shift · 달리기 버튼</div>
+        <div><span class="k">손전등</span> F · 손전등 버튼</div>
+        <div><span class="k">상호작용</span> E · 조사 버튼</div>
+      </div>
+      <div class="title-warn">※ 이 게임에는 갑작스러운 화면 연출과 큰 소리가 포함되어 있습니다.</div>
+    </div>
+  </div>
+
+  <!-- ============ HUD ============ -->
+  <div id="hud" class="hidden">
+    <div id="hud-top">
+      <div class="hud-left">
+        <div id="zone-label">현관 로비</div>
+        <div class="objective"><span class="obj-tag">목표</span><span id="objective-text"></span></div>
+        <div class="counters">단서 <b id="clue-count">0 / 7</b><span class="dot">·</span>열쇠 <b id="key-count">0 / 6</b></div>
+        <div id="inventory"></div>
+      </div>
+      <div class="hud-right">
+        <div class="meter">
+          <div class="meter-label">정신력</div>
+          <div class="bar"><div id="mental-fill"></div></div>
+        </div>
+        <div class="meter">
+          <div class="meter-label">기력</div>
+          <div class="bar thin"><div id="stamina-fill"></div></div>
+        </div>
+        <button id="btn-mute" class="round-btn" aria-label="음소거">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square">
+            <path d="M4 9h4l5-4v14l-5-4H4z" />
+            <path class="wave" d="M16 8.5c1.4 1 2.2 2.2 2.2 3.5s-.8 2.5-2.2 3.5" />
+            <path class="mute-x" d="M16 9l5 6M21 9l-5 6" />
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="crosshair"></div>
+
+    <div id="prompt">
+      <span id="prompt-key">E</span>
+      <div class="prompt-body">
+        <span id="prompt-text"></span>
+        <span id="prompt-sub"></span>
+      </div>
+    </div>
+
+    <div id="toast"></div>
+
+    <div id="joy-zone">
+      <div id="joy-base"><div id="joy-knob"></div></div>
+    </div>
+
+    <div id="action-buttons">
+      <button id="btn-sprint" class="act-btn">달리기</button>
+      <button id="btn-interact" class="act-btn xl">조사</button>
+      <button id="btn-flash" class="act-btn active">손전등</button>
+    </div>
+  </div>
+
+  <!-- ============ CUTSCENE OVERLAY ============ -->
+  <div id="cutscene" class="hidden">
+    <div class="letterbox top"></div>
+    <div class="letterbox bottom"></div>
+    <div id="cut-chapter"></div>
+    <div id="cut-subtitle"></div>
+    <button id="cut-skip">건너뛰기</button>
+    <div id="cut-flash"></div>
+  </div>
+
+  <!-- ============ JUMP SCARE OVERLAY ============ -->
+  <div id="scare" class="hidden">
+    <div id="scare-flash"></div>
+    <div id="scare-text"></div>
+  </div>
+
+  <!-- ============ HIDDEN (LOCKER) OVERLAY ============ -->
+  <div id="hidden-overlay">
+    <div class="slats"></div>
+    <div class="hint"></div>
+  </div>
+
+  <!-- ============ ENDING CARD ============ -->
+  <div id="screen-ending" class="screen hidden">
+    <div class="ending-wrap">
+      <div class="ending-kicker">ENDING</div>
+      <h2 id="ending-title">존재하지 않았던 동생</h2>
+      <div class="ending-line"></div>
+      <p id="ending-msg">“오빠, 이제 나를 놓아줘…”</p>
+      <p class="ending-desc">
+        일어나 보니 동생은 애초에 태어난 적이 없었다.<br />
+        학교도, 귀신도, 노란 우비도 — 전부 혼자인 밤이 만들어낸 꿈이었다.
+      </p>
+      <div class="ending-stats">
+        <div><span>수집한 단서</span><b id="ending-clues">7 / 7</b></div>
+        <div><span>플레이 시간</span><b id="ending-time">00:00</b></div>
+        <div><span>기록 코드</span><b id="ending-code">—</b></div>
+      </div>
+      <div class="ending-actions">
+        <button id="btn-again" class="btn primary">다시 하기</button>
+        <button id="btn-ending-title" class="btn">타이틀로</button>
+      </div>
+      <div class="ending-saved">엔딩 기록이 저장되었습니다.</div>
+    </div>
+  </div>
+
+  <div id="fade"></div>
+  <div id="loading">불을 켜는 중…</div>
+  <div id="view-label" class="hidden"></div>
+
+  <script type="module" src="./js/game.js"></script>
+</body>
+</html>

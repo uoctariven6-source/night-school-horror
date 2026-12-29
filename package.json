@@ -1,0 +1,23 @@
+{
+  "name": "night-school-horror",
+  "version": "1.0.0",
+  "description": "「어둠의 학교」 — 3D 1인칭 학교 공포 게임 (Three.js r169 WebGL, 절차적 3D 모델링·PBR 텍스처·귀신 5종·컷신·조이스틱·엄격한 충돌/잠금·Neon Postgres 세이브·Render Free)",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/run.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@neondatabase/serverless": "^1.2.2",
+    "ws": "^8.18.0"
+  },
+  "license": "MIT"
+}
