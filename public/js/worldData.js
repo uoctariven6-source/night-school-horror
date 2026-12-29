@@ -1,4 +1,4 @@
-// 《없는 아이》 (THE MISSING CHILD) v2.1.0 — shared world definition & authoritative game rules.
+// 《없는 아이》 (THE MISSING CHILD) v2.1.1 — shared world definition & authoritative game rules.
 // Imported by the browser client, the Node server (validation / anti-cheat) and the test suite.
 // No DOM or three.js dependencies here on purpose.
 // 12 zones · 5 chapters · 6 puzzles · 8 ghosts · 3 floors + basement (laid out at X offsets, stairs teleport).
@@ -565,7 +565,9 @@ export function createInitialState() {
     zone: 'lobby',
     mental: 100,
     playSeconds: 0,
-    seq: 0
+    seq: 0,
+    // v2.1.1 — one-shot log of non-lethal scares/peeks already fired (a trigger never fires twice in the same save)
+    scareFired: []
   };
 }
 
@@ -607,6 +609,7 @@ export function normalizeState(raw) {
   s.mental = Math.max(0, Math.min(100, Number(raw.mental) || 100));
   s.playSeconds = Math.max(0, Math.min(86400, Number(raw.playSeconds) || 0));
   s.seq = Math.max(0, Number(raw.seq) || 0);
+  s.scareFired = Array.isArray(raw.scareFired) ? [...new Set(raw.scareFired.filter((k) => typeof k === 'string' && k.length >= 3 && k.length <= 80))].slice(0, 200) : [];
   s.zone = zoneAt(s.position.x, s.position.z) || 'lobby';
   return s;
 }
@@ -677,6 +680,11 @@ export function applyAction(state, action) {
   const type = action && action.type;
   const pos = action && action.pos;
   if (!type) return fail('BAD_ACTION', '잘못된 요청', 400);
+  // v2.1.1 — merge the client's one-shot scare log (union only; entries can never be removed)
+  if (Array.isArray(action.scareFired)) {
+    const clean = action.scareFired.filter((k) => typeof k === 'string' && k.length >= 3 && k.length <= 80).slice(0, 80);
+    s.scareFired = [...new Set([...(Array.isArray(s.scareFired) ? s.scareFired : []), ...clean])].slice(0, 200);
+  }
 
   if (type === 'sync' || type === 'checkpoint') {
     if (!validPos(s, pos)) return fail('INVALID_POSITION', '갈 수 없는 위치다. (충돌/경계 차단)', 422);
@@ -897,7 +905,7 @@ const MAX_SYNC_JUMP = 25; // meters between periodic syncs
 export const GAME_META = {
   title: '없는 아이',
   subtitle: 'THE MISSING CHILD',
-  version: '2.1.0',
+  version: '2.1.1',
   service: 'night-school-horror',
   endingTitle: '형, 나 여기 있어.',
   endingId: 'ending_missing_child'
@@ -924,8 +932,9 @@ export const SCARE_RULES = {
   minDurationMs: 650,
   maxDurationMs: 1250,
   lethal: false,             // jump scares never kill or force a respawn
-  flickerIntervalMs: [15000, 24000],
-  peekIntervalMs: [7000, 13000]
+  // v2.1.1: the fixed-interval ambient peek / flicker timers were removed — scares are event-triggered & one-shot only
+  ambientPeriodic: false,
+  oneShotPerTrigger: true
 };
 // Scripted jump scares fired by the client director (game.js). `trigger`: door / item / zone / turn / finale.
 export const JUMPSCARES = [

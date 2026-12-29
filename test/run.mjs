@@ -1,4 +1,4 @@
-// 《없는 아이》 v2.1.0 — test suite: world data (12 zones · 5 chapters · 6 puzzles · 8 ghosts), door clearance / open passage,
+// 《없는 아이》 v2.1.1 — test suite: world data (12 zones · 5 chapters · 6 puzzles · 8 ghosts), door clearance / open passage,
 // 3D raycast interaction keys + priority, jump-scare fairness, collision/wall-clip fuzz, zone locks & stairs, puzzle rules,
 // full playthrough, anti-cheat server validation and Neon persistence (isolated schema).
 // Run: HORROR_NEON_DATABASE_URL="postgresql://..." DB_DRIVER=neon npm test
@@ -14,6 +14,8 @@ import {
   createInitialState, normalizeState, applyAction, canPickup, canOpenDoor, canTakeStairs, isWalkable, moveWithCollision,
   zoneAt, accessibleZones, isZoneAccessible, circleInsideRects, rectsFor, obstaclesFor
 } from '../public/js/worldData.js';
+import { GHOST_PHOTO, GHOST_INFO } from '../public/js/ghosts.js';
+import { GHOST_PHOTO_FILES, GHOST_PHOTO_ASPECT } from '../public/js/textures.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -152,7 +154,7 @@ check(WALLS.every((w) => Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]) > 0.05), '
 section('A2. v2.1.0 — 열린 문 통로·3D 직접 터치·점프스케어 규칙');
 {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  check(GAME_META.version === '2.1.0' && pkg.version === '2.1.0', '버전 2.1.0 (GAME_META · package.json)', `meta ${GAME_META.version} / pkg ${pkg.version}`);
+  check(GAME_META.version === '2.1.1' && pkg.version === '2.1.1', '버전 2.1.1 (GAME_META · package.json)', `meta ${GAME_META.version} / pkg ${pkg.version}`);
   // v2.0.0 bug: room walls were emitted without door gaps — every doorway must be wall-free at the door plane (corridor wall AND room wall).
   const eps = 0.06;
   const blockersOf = (d) => {
@@ -214,6 +216,55 @@ section('A2. v2.1.0 — 열린 문 통로·3D 직접 터치·점프스케어 규
   // every existing ghost action remains intact, library hide shelf obstacle doesn't block its own hide spot
   const hideShelf = HIDE_SPOTS.find((h) => h.id === 'hide_shelf');
   check(!!hideShelf && isWalkable(hideShelf.pos[0], hideShelf.pos[1], createInitialState()) && zoneAt(hideShelf.pos[0], hideShelf.pos[1]) === 'library', '도서관 은신 책장 앞 숨기 좌표 워커블');
+}
+
+// ================================================================== A3. v2.1.1: real ghost photos (6) + abnormal poses & broken motion
+section('A3. v2.1.1 — 실제 귀신 사진 6장 내장 · 3D 얼굴/점프스케어 · 비정상 자세·끊기는 모션');
+{
+  const assert = (await import('node:assert')).default;
+  void assert;
+  const photoNames = ['ghost_teeth', 'ghost_upside', 'ghost_bulge', 'ghost_stitched', 'ghost_tall', 'ghost_closeup'];
+  const dir = path.join(ROOT, 'public/assets/ghosts');
+  const files = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+  check(photoNames.every((n) => files.includes(n + '.jpg')), '실제 공포 사진 6장 public/assets/ghosts/ 내장', files.join(','));
+  const sizesOk = photoNames.every((n) => { const p = path.join(dir, n + '.jpg'); if (!fs.existsSync(p)) return false; const b = fs.readFileSync(p); return b.length > 10000 && b[0] === 0xff && b[1] === 0xd8; });
+  check(sizesOk, '사진 6장 모두 유효한 JPEG(10KB 이상, SOI 매직 바이트)');
+  check(Object.keys(GHOST_PHOTO_FILES).length === 6 && Object.values(GHOST_PHOTO_FILES).every((f) => photoNames.includes(f.replace('.jpg', ''))), 'GHOST_PHOTO_FILES 레지스트리: 6개 파일명 매핑', JSON.stringify(GHOST_PHOTO_FILES));
+  check(Object.keys(GHOST_PHOTO_ASPECT).length === 6 && Object.values(GHOST_PHOTO_ASPECT).every((a) => a > 0.5 && a < 2), '사진 6장 원본 종횡비 정의');
+  const mainGhosts = ['teacher', 'underbed', 'mirror', 'tube', 'librarian', 'pianist', 'announcer', 'child'];
+  check(mainGhosts.every((g) => !!GHOST_PHOTO[g]) && ['longhair', 'student', 'necksnap', 'shadow', 'sibling'].every((g) => !!GHOST_PHOTO[g]), '본편 귀신 8종 + 출현용 5종 모두 실제 사진 얼굴 배정', JSON.stringify(GHOST_PHOTO));
+  check(new Set([...Object.values(GHOST_PHOTO), 'tall']).size === 6 && Object.values(GHOST_PHOTO).every((v) => !!GHOST_PHOTO_FILES[v]), '사진 6장 모두 사용됨 (얼굴 5종: teeth·upside·bulge·stitched·closeup + 전신 실루엣 tall)');
+  const texSrc = fs.readFileSync(path.join(ROOT, 'public/js/textures.js'), 'utf8');
+  const ghostSrc = fs.readFileSync(path.join(ROOT, 'public/js/ghosts.js'), 'utf8');
+  const gameSrc = fs.readFileSync(path.join(ROOT, 'public/js/game.js'), 'utf8');
+  check(texSrc.includes('THREE.TextureLoader') && texSrc.includes('SRGBColorSpace') && texSrc.includes('/assets/ghosts/ghost_') && texSrc.includes('createPhotoFaceMesh'), 'textures.js: THREE.TextureLoader 로드 · SRGBColorSpace · 곡면 사진 얼굴 메시');
+  check(texSrc.includes('paintGhostPhotoMask') && texSrc.includes('smoothstep') && texSrc.includes('d[i + 3] = Math.round(255 * a)'), 'textures.js: 알파 마스크(불규칙 타원·실루엣 페이드) + 어두운 비네팅 블렌딩으로 사각 테두리 제거');
+  check(ghostSrc.includes('createPhotoFaceMesh') && ghostSrc.includes('face.group.visible = false') && ghostSrc.includes('setPhoto(name)') && ghostSrc.includes('GHOST_PHOTO') && ghostSrc.includes("createPhotoFaceMesh('tall'") && ghostSrc.includes('setTall(on)'), 'ghosts.js: 저폴리곤 얼굴 숨김 + 실제 사진 얼굴 메시 부착 · 사진 교체(setPhoto) · 전신 ghost_tall 카드(setTall)');
+  check(gameSrc.includes('createPhotoFaceMesh') && gameSrc.includes('setPhotoFaceTexture') && gameSrc.includes("photoName === 'upside'") && gameSrc.includes('1.42 - 1.14 * rush'), 'game.js: 점프스케어 = 실제 사진 얼굴 1.42m→0.28m 급돌진 · ghost_upside 거꾸로 회전');
+  check(gameSrc.includes('PEEK_POSES') && ['upside_ceiling', 'doorframe_hang', 'crawl_floor', 'lean_wall', 'bent_spine'].every((p) => gameSrc.includes(p)) && gameSrc.includes('PEEK_HANG_Y'), 'game.js: 비정상 자세 5종(천장 거꾸로 매달리기 · 문틀 매달리기 · 바닥 기어가기 · 벽 기울기 · 꺽인 척추) 정의');
+  check(gameSrc.includes('function applyPeekPose') && gameSrc.includes('Math.PI + (frozen') && gameSrc.includes('1.42 + Math.sin') && gameSrc.includes('-0.86 + Math.sin'), 'game.js: 거꾸로 매달리기(π 회전, y≈2.5m) · 바닥 기어가기(y≈0.3~0.5m, 목 들어 올림) · 기울기 자세 렌더링');
+  check(gameSrc.includes('function ghostStutter') && gameSrc.includes('function ghostBrokenPosture') && gameSrc.includes('ghostStutter(g, dt, 1)') && gameSrc.includes('ghostBrokenPosture(g, t, dt'), 'game.js: 스톱모션성 0.1초 정지→돌진(ghostStutter) + 목 꺾임·경련(ghostBrokenPosture) 을 추격·순찰 모션에 적용');
+  check(gameSrc.includes('pk.freezeT = 0.09 + Math.random() * 0.07') && gameSrc.includes('pk.lungeT = pk.lungeDur') && gameSrc.includes('pk.twitchBurst'), 'game.js: peek 끊김 모션 — 0.1초 정지 후 급격한 꺾임 돌진 + 경련 버스트');
+  check(SCARE_RULES.lethal === false && SCARE_RULES.mentalFloor === 15 && SCARE_RULES.maxMentalDamage === 9, 'v2.1.1에서도 비살상 규칙 유지: lethal false · 정신력 하한 15 · 1회 상한 9');
+  // no 2D DOM overlay for the ghost photos: only 3D canvas/Three.js texture usage
+  check(!/<img[^>]*ghost_|ghost_teeth\.jpg[^'"`]*["']\s*style|DOM.*ghost.*photo/i.test(gameSrc), '2D DOM 오버레이 대체 없음 — Three.js 3D 씬 안에서만 사진 텍스처 렌더링');
+  // ---- v2.1.1 follow-up: NO periodic ambient peek / flicker timers; scares are event-triggered and one-shot
+  check(!gameSrc.includes('now >= state.director.nextPeekAt') && !gameSrc.includes('now >= state.director.nextFlickerAt') && !gameSrc.includes('nextTurnPeekAt && state.director.turnedAccum') && !gameSrc.includes('peekIntervalMs') && !gameSrc.includes('flickerIntervalMs'),
+    'updateDirector: 주기적 peek(7~13초) · 플리커(11~19초) · 뒤돌기 쿨다운 타이머 완전 제거 — 고정 간격 반복 출현 없음');
+  check(SCARE_RULES.ambientPeriodic === false && SCARE_RULES.oneShotPerTrigger === true, 'SCARE_RULES: ambientPeriodic=false · oneShotPerTrigger=true');
+  check(gameSrc.includes('function scareAlreadyFired') && gameSrc.includes('function markScareFired') && gameSrc.includes("key = 'peek_turn:' + z") && gameSrc.includes('payload.scareFired = scareFiredList()'),
+    'game.js: 1회성 발동 기록(scareFired) · 구역별 뒤돌기 peek_turn:<zone> 1회 제한 · 서버 세이브에 scareFired 동기화');
+  check(!/if\s*\(\s*!state\.peek\s*&&\s*!chasing\s*&&\s*now\s*>=/.test(gameSrc) && (gameSrc.match(/startPeek\(/g) || []).length <= 4,
+    'updateDirector: 상시(비이벤트) startPeek 호출 없음 — 출현은 상황 트리거(뒤돌기 1회)로만');
+  {
+    const s0 = createInitialState();
+    check(Array.isArray(s0.scareFired) && s0.scareFired.length === 0, 'createInitialState: scareFired 배열 초기화');
+    const s1 = normalizeState({ ...s0, scareFired: ['js_door_classroom', 'peek_turn:lobby', 123, 'x', 'js_door_classroom'] });
+    check(s1.scareFired.length === 2 && s1.scareFired.includes('js_door_classroom') && s1.scareFired.includes('peek_turn:lobby'), 'normalizeState: scareFired 유효 항목만 중복 제거 유지', JSON.stringify(s1.scareFired));
+    const r1 = applyAction(s0, { type: 'sync', pos: { x: START.x, z: START.z, yaw: 0 }, scareFired: ['js_zone_lobby', 'peek_turn:lobby'] });
+    const r2 = applyAction(r1.state, { type: 'sync', pos: { x: START.x, z: START.z, yaw: 0 }, scareFired: ['peek_turn:lobby', 'flicker:lobby'] });
+    check(r1.ok && r2.ok && JSON.stringify(r2.state.scareFired) === JSON.stringify(['js_zone_lobby', 'peek_turn:lobby', 'flicker:lobby']), 'applyAction sync: scareFired 합집합 누적 (제거 없음 · 중복 없음)', JSON.stringify(r2.state && r2.state.scareFired));
+  }
 }
 
 // ================================================================== B. collision & wall-clip fuzz
@@ -596,7 +647,7 @@ if (!DB_URL) {
     for (let i = 0; i < 40; i++) { try { const r = await jf('GET', '/api/health'); if (r.status === 200) { health = r.data; break; } } catch (_) {} await new Promise((r) => setTimeout(r, 500)); }
     check(!!health && health.ok === true && health.db.connected === true, '서버 기동 + /api/health 200 + db.connected=true', health ? JSON.stringify({ v: health.version, db: health.db, content: health.content }) : logs.slice(0, 300));
     const ct = health && health.content || {};
-    check(health && health.service === 'night-school-horror' && health.version === '2.1.0' && health.title === '없는 아이' && ct.zones === 12 && ct.chapters === 5 && ct.ghosts === 8 && ct.puzzles === 6 && ct.clues === 11 && ct.keys === 7 && ct.items === 18 && ct.doors === 9, '/api/health v2.1.0 콘텐츠 메타: 구역 12 · 챕터 5 · 귀신 8 · 퍼즐 6 · 단서 11 · 열쇠 7 · 아이템 18 · 문 9');
+    check(health && health.service === 'night-school-horror' && health.version === '2.1.1' && health.title === '없는 아이' && ct.zones === 12 && ct.chapters === 5 && ct.ghosts === 8 && ct.puzzles === 6 && ct.clues === 11 && ct.keys === 7 && ct.items === 18 && ct.doors === 9, '/api/health v2.1.1 콘텐츠 메타: 구역 12 · 챕터 5 · 귀신 8 · 퍼즐 6 · 단서 11 · 열쇠 7 · 아이템 18 · 문 9');
 
     const sess = await jf('POST', '/api/session', {});
     check(sess.status === 201 && /^[a-f0-9]{32}$/.test(sess.data.token) && /^[A-Z2-9]{8}$/.test(sess.data.code), 'POST /api/session: 새 세이브(토큰 32hex + 8자리 코드) 생성', sess.data && sess.data.code);
@@ -741,7 +792,7 @@ if (!DB_URL) {
     check(threeRes.status === 200 && (await threeRes.text()).length > 100000, 'Three.js r169 로컬 번들 서빙 (CDN 없음)');
     const rulesRes = await fetch(base + '/js/worldData.js');
     const rulesTxt = await rulesRes.text();
-    check(rulesRes.status === 200 && rulesTxt.includes('export function applyAction') && rulesTxt.includes("version: '2.1.0'"), '공유 규칙 모듈(worldData.js v2.1.0) 서빙');
+    check(rulesRes.status === 200 && rulesTxt.includes('export function applyAction') && rulesTxt.includes("version: '2.1.1'"), '공유 규칙 모듈(worldData.js v2.1.1) 서빙');
     const iconsRes = await fetch(base + '/js/icons.js');
     check(iconsRes.status === 200 && (await iconsRes.text()).includes('ICONS'), '커스텀 SVG 아이콘 모듈(icons.js) 서빙');
 

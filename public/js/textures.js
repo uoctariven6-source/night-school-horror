@@ -1305,6 +1305,130 @@ function makeWindowTexture() {
   return canvasTexture(c, { srgb: true });
 }
 
+// ================================================================== v2.1.1: embedded real horror photos (6 photos in /assets/ghosts/)
+// The 6 photos are loaded with THREE.TextureLoader into an offscreen canvas where an irregular oval / silhouette
+// alpha mask + dark vignette is baked in, so no rectangular border ever shows against the 3D darkness.
+export const GHOST_PHOTO_FILES = {
+  teeth: 'ghost_teeth.jpg', upside: 'ghost_upside.jpg', bulge: 'ghost_bulge.jpg',
+  stitched: 'ghost_stitched.jpg', tall: 'ghost_tall.jpg', closeup: 'ghost_closeup.jpg'
+};
+export const GHOST_PHOTO_ASPECT = { teeth: 513 / 581, upside: 300 / 324, bulge: 391 / 478, stitched: 347 / 360, tall: 429 / 634, closeup: 442 / 450 };
+const GHOST_PHOTO_EDGE = { teeth: 'face', upside: 'face', bulge: 'face', stitched: 'face', closeup: 'face', tall: 'body' };
+
+function smoothstep(e0, e1, x) {
+  const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+  return t * t * (3 - 2 * t);
+}
+
+function paintGhostPhotoMask(canvas, img, name) {
+  const W = canvas.width, H = canvas.height;
+  const ctx = canvas.getContext('2d');
+  // cover-fit the photo into the canvas
+  const ir = img.naturalWidth / img.naturalHeight, cr = W / H;
+  let sw = img.naturalWidth, sh = img.naturalHeight, sx = 0, sy = 0;
+  if (ir > cr) { sw = img.naturalHeight * cr; sx = (img.naturalWidth - sw) / 2; }
+  else { sh = img.naturalWidth / cr; sy = (img.naturalHeight - sh) / 2; }
+  ctx.clearRect(0, 0, W, H);
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, W, H);
+  const id = ctx.getImageData(0, 0, W, H);
+  const d = id.data;
+  const body = GHOST_PHOTO_EDGE[name] === 'body';
+  for (let y = 0; y < H; y++) {
+    const ny = (y / (H - 1)) * 2 - 1;
+    for (let x = 0; x < W; x++) {
+      const nx = (x / (W - 1)) * 2 - 1;
+      let a;
+      if (body) {
+        // full-body silhouette: fade all four edges into the dark scene
+        const ex = 1 - Math.abs(nx), ey = 1 - Math.abs(ny);
+        a = smoothstep(0.0, 0.24, ex) * smoothstep(0.0, 0.12, ey);
+      } else {
+        // irregular oval vignette: soft ellipse + noise wobble so the border never reads as a card
+        const wob = (fbm(x / 46, y / 46, 911, 3) - 0.5) * 0.18;
+        const r = Math.sqrt(nx * nx * 0.94 + ny * ny * 0.98) + wob;
+        a = 1 - smoothstep(0.60, 1.0, r);
+      }
+      const i = (y * W + x) * 4;
+      // dim the outer ring into the dark background tone (no bright halo)
+      const dim = body ? (0.30 + 0.70 * a) : (0.18 + 0.82 * a);
+      d[i] = Math.min(255, d[i] * dim);
+      d[i + 1] = Math.min(255, d[i + 1] * dim);
+      d[i + 2] = Math.min(255, d[i + 2] * dim);
+      d[i + 3] = Math.round(255 * a);
+    }
+  }
+  ctx.putImageData(id, 0, 0);
+}
+
+const photoCache = {};
+// Real photo texture (THREE.TextureLoader → SRGB canvas texture). Painted into the masked canvas once loaded.
+export function ghostPhoto(name) {
+  const key = GHOST_PHOTO_FILES[name] ? name : 'closeup';
+  if (!photoCache[key]) {
+    const aspect = GHOST_PHOTO_ASPECT[key] || 1;
+    const canvas = makeCanvas(512, Math.max(64, Math.round(512 / aspect)));
+    const tex = canvasTexture(canvas, { srgb: true, anisotropy: 8 });
+    tex.userData = { name: key, loaded: false, failed: false, canvas };
+    photoCache[key] = tex;
+    const loader = new THREE.TextureLoader();
+    loader.setCrossOrigin('anonymous');
+    loader.load(
+      `/assets/ghosts/ghost_${key}.jpg`,
+      (loaded) => {
+        try {
+          const img = loaded.image;
+          paintGhostPhotoMask(canvas, img, key);
+          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.needsUpdate = true; tex.userData.loaded = true;
+          if (loaded.dispose) loaded.dispose();
+        } catch (e) { console.warn('[ghost photo] paint failed', key, e); }
+      },
+      undefined,
+      () => { tex.userData.failed = true; console.warn('[ghost photo] load failed', key); }
+    );
+  }
+  return photoCache[key];
+}
+export function ghostPhotoStatus() {
+  return Object.keys(GHOST_PHOTO_FILES).map((k) => { const t = ghostPhoto(k); return { name: k, loaded: !!t.userData.loaded, failed: !!t.userData.failed, aspect: GHOST_PHOTO_ASPECT[k] }; });
+}
+// Curved photo-face mesh: unit-width plane (height = 1/aspect) bowed toward the viewer; scale uniformly via mesh.scale.
+export function createPhotoFaceMesh(name, { size = 1, curve = 0.72, emissive = 0.55, opacity = 1, alphaTest = 0.02 } = {}) {
+  const key = GHOST_PHOTO_FILES[name] ? name : 'closeup';
+  const aspect = GHOST_PHOTO_ASPECT[key] || 1;
+  const geo = new THREE.PlaneGeometry(1, 1 / aspect, 20, 20);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i);
+    const nx = x * 2, ny = (y * aspect) * 2;
+    const bulge = curve * (1 - Math.min(1, nx * nx * 0.62 + ny * ny * 0.38));
+    pos.setZ(i, bulge * 0.5);
+  }
+  geo.computeVertexNormals();
+  const tex = ghostPhoto(key);
+  const mat = new THREE.MeshStandardMaterial({
+    map: tex, emissiveMap: tex, emissive: new THREE.Color(0xffffff), emissiveIntensity: emissive,
+    roughness: 0.82, metalness: 0.0, transparent: true, opacity, alphaTest, depthWrite: false, side: THREE.DoubleSide
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.scale.setScalar(size);
+  mesh.renderOrder = 6;
+  mesh.userData.photo = key;
+  mesh.userData.baseSize = size;
+  mesh.userData.geoAspect = aspect;
+  return mesh;
+}
+// Swap the photo on an existing face mesh (keeps the mesh's width; adjusts Y so the new aspect is not stretched).
+export function setPhotoFaceTexture(mesh, name) {
+  const key = GHOST_PHOTO_FILES[name] ? name : 'closeup';
+  const tex = ghostPhoto(key);
+  mesh.material.map = tex; mesh.material.emissiveMap = tex; mesh.material.needsUpdate = true;
+  mesh.userData.photo = key;
+  const aspect = GHOST_PHOTO_ASPECT[key] || 1;
+  const base = mesh.userData.baseSize || 1;
+  mesh.scale.set(base, base * (mesh.userData.geoAspect || aspect) / aspect, base);
+}
+
 // ================================================================== library (cached)
 const cache = {};
 export const T = {

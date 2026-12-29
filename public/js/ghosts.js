@@ -2,7 +2,7 @@
 // Five characters: long-haired corridor ghost (처녀귀신), smiling classroom student,
 // neck-snapped science/office ghost, shadow stalker, and the final 3-year-old sibling ghost.
 import * as THREE from '../vendor/three.module.min.js';
-import { T, FACE, makeRng } from './textures.js';
+import { T, FACE, makeRng, createPhotoFaceMesh, setPhotoFaceTexture, GHOST_PHOTO_ASPECT } from './textures.js';
 
 const V3 = (x, y, z) => new THREE.Vector3(x, y, z);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -543,6 +543,13 @@ function buildHand(skinMat, side, scale = 1) {
 }
 
 // ------------------------------------------------------------------ ghost assembly
+// v2.1.1 — real horror photo face for each ghost type (6 embedded photos in /assets/ghosts/)
+export const GHOST_PHOTO = {
+  teacher: 'teeth', underbed: 'stitched', mirror: 'bulge', tube: 'bulge', librarian: 'closeup',
+  pianist: 'stitched', announcer: 'teeth', child: 'stitched',
+  longhair: 'bulge', student: 'teeth', necksnap: 'upside', shadow: 'closeup', sibling: 'stitched'
+};
+
 export const GHOST_INFO = {
   // ---- v2.0.0 roster (《없는 아이》 8종)
   teacher: { id: 'teacher', name: '칠판 앞의 선생님', height: 1.86, desc: '어두운 교복 차림으로 칠판 앞에 서서 고개만으로 움직임을 따라오는 감시형 귀신' },
@@ -567,6 +574,7 @@ export function createGhost(type) {
   const rx = isChild ? 0.088 : 0.096, ry = isChild ? 0.102 : 0.124, rz = isChild ? 0.090 : 0.102;
   const root = new THREE.Group();
   root.name = 'ghost_' + type;
+  root.rotation.order = 'YXZ';
 
   const neckPivotY = { longhair: 1.385, student: 1.36, necksnap: 1.40, shadow: 2.06, sibling: 0.665, child: 0.665,
     teacher: 1.52, announcer: 1.86, librarian: 1.42, tube: 1.43, underbed: 0.70, mirror: 0.84, pianist: 0.80 }[type];
@@ -881,6 +889,28 @@ export function createGhost(type) {
 
   const face = buildFace({ variant, child: isChild, rx, ry, rz });
   headGroup.add(face.group);
+  // v2.1.1 — low-poly procedural face is replaced by the real photo face (curved mesh, alpha-masked canvas texture)
+  face.group.visible = false;
+  const skull = new THREE.Mesh(
+    new THREE.SphereGeometry(1, 24, 18),
+    new THREE.MeshStandardMaterial({ color: type === 'shadow' ? 0x05070c : 0x0c0f13, roughness: 0.92, metalness: 0.0 })
+  );
+  skull.scale.set(rx * 0.96, ry * 0.96, rz * 0.94);
+  headGroup.add(skull);
+  const photoName = GHOST_PHOTO[type] || 'closeup';
+  const photoSize = rx * 2.7;
+  const photoFace = createPhotoFaceMesh(photoName, {
+    size: photoSize, curve: 0.78,
+    emissive: type === 'shadow' ? 0.32 : (isChild ? 0.52 : 0.6)
+  });
+  photoFace.position.set(0, isChild ? 0.002 : 0.004, rz * 0.16);
+  headGroup.add(photoFace);
+  // v2.1.1 — ghost_tall.jpg full-body silhouette (emaciated figure): used instead of the low-poly body for leaning/corner peeks
+  const tallSize = rx * 11.2;
+  const tallCard = createPhotoFaceMesh('tall', { size: tallSize, curve: 0.26, emissive: 0.5 });
+  tallCard.position.set(0, tallSize / (GHOST_PHOTO_ASPECT.tall || 0.677) / 2, 0.02);
+  tallCard.visible = false;
+  root.add(tallCard);
 
   // ears (adults)
   if (!isChild) {
@@ -919,8 +949,30 @@ export function createGhost(type) {
   const ghost = {
     type, info: GHOST_INFO[type], root, body, headPivot, headGroup, hairGroup,
     face, jaw: face.jaw, cavity: face.cavity, eyes: face.eyes,
+    photoFace, photoName, photoBaseSize: photoSize, photoGeoAspect: GHOST_PHOTO_ASPECT[photoName] || 1, tallCard,
     height: GHOST_INFO[type].height, headY: neckPivotY + headOffsetY,
     jawValue: 0, blink: 0, twitch: 0,
+    // v2.1.1 — swap the real photo face (e.g. ghost_upside for a hanging pose) without rebuilding the ghost
+    setPhoto(name) {
+      const key = name || GHOST_PHOTO[type] || 'closeup';
+      setPhotoFaceTexture(photoFace, key);
+      photoFace.scale.set(this.photoBaseSize, this.photoBaseSize * (this.photoGeoAspect || 1) / (GHOST_PHOTO_ASPECT[key] || 1), this.photoBaseSize);
+      this.photoName = key;
+    },
+    // full-body ghost_tall.jpg card replaces the procedural body (bent/leaning wall poses)
+    setTall(on) {
+      tallCard.visible = !!on;
+      body.visible = !on;
+      hairGroup.visible = !on;
+      headGroup.visible = !on;
+    },
+    resetPose() {
+      root.rotation.order = 'YXZ';
+      root.rotation.set(0, root.rotation.y, 0);
+      headPivot.rotation.set(headTilt.x, headTilt.y, headTilt.z);
+      if (photoFace) photoFace.rotation.set(0, 0, 0);
+      this.setTall(false);
+    },
     setJaw(v) {
       this.jawValue = clamp(v, 0, 1);
       const j = this.jawValue;

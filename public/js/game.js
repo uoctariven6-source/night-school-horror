@@ -1,6 +1,7 @@
-// 《없는 아이》 v2.1.0 — main game orchestrator
+// 《없는 아이》 v2.1.1 — main game orchestrator
 // title → PART 1 opening cutscene → PART 2 direct-touch 3D exploration → finale → PART 3 ending cutscene → ending card.
 // v2.1.0: THREE.Raycaster direct 3D-object interaction (tap/click/aim) + non-lethal jump-scare director.
+// v2.1.1: 6 real horror photos embedded as 3D ghost faces / jump-scare close-ups + abnormal poses & broken motion.
 import * as THREE from '../vendor/three.module.min.js';
 import {
   ZONES, ZONE_NAME, ZONE_CHAPTER, CHAPTER_NAME, DOORS, ITEMS, ITEM_MAP, STAIRS, PUZZLE_DATA, PUZZLE_SPOTS, SPECIAL_SPOTS, HIDE_SPOTS,
@@ -9,7 +10,8 @@ import {
   createInitialState, normalizeState, applyAction, canPickup, canOpenDoor, canTakeStairs, isWalkable, moveWithCollision, zoneAt, floorAt
 } from './worldData.js';
 import { buildSchool } from './school.js';
-import { createGhost, GHOST_INFO, createHumanFigure } from './ghosts.js';
+import { createGhost, GHOST_INFO, GHOST_PHOTO, createHumanFigure } from './ghosts.js';
+import { ghostPhotoStatus, createPhotoFaceMesh, setPhotoFaceTexture, GHOST_PHOTO_ASPECT } from './textures.js';
 import { HorrorAudio } from './audio.js';
 import { createOpeningScene, createEndingScene, PART1_CUES, PART3_CUES } from './cutscenes.js';
 import { icon } from './icons.js';
@@ -46,7 +48,8 @@ const state = {
   visited: new Set(),
   local: {
     curtainOpened: false, mirrorStage: 0, p1Selected: null, anomaly: false, stairStage: 0, stairYawStart: 0,
-    seenSpecials: {}, readLog: false, annTimer: 8, hintT: 0, lastZone: null, pickupTimes: {}, teacherWarned: false, ambientT: 3
+    seenSpecials: {}, readLog: false, annTimer: 8, hintT: 0, lastZone: null, pickupTimes: {}, teacherWarned: false, ambientT: 3,
+    scareFired: new Set()
   },
   markers: new Map(),
   hold: null,
@@ -139,7 +142,15 @@ function createScareRig() {
   const key = new THREE.PointLight(0xffe4d2, 24, 6, 1.5); key.position.set(0.5, 1.5, 1.1); s.add(key);
   const rim = new THREE.PointLight(0x4fa8ff, 26, 6, 1.5); rim.position.set(-0.7, 1.45, -0.6); s.add(rim);
   const red = new THREE.PointLight(0xff2a22, 0, 5, 1.8); red.position.set(0, 1.2, 0.9); s.add(red);
-  return { scene: s, camera: cam, key, rim, red, ghostCache: {}, ghost: null };
+  // v2.1.1 — real photo close-up (one of the 6 photos) that lunges straight into the lens during jump scares
+  const photo = createPhotoFaceMesh('closeup', { size: 0.44, curve: 0.3, emissive: 0.8, alphaTest: 0.01 });
+  photo.visible = false; photo.position.set(0, 0, 0); s.add(photo);
+  return { scene: s, camera: cam, key, rim, red, ghostCache: {}, ghost: null, photo, photoName: null, photoBase: 0.44 };
+}
+function scarePhotoFor(type, override) {
+  if (override) return override;
+  if (type === 'necksnap') return 'upside';
+  return GHOST_PHOTO[type] || 'closeup';
 }
 function getScareGhost(type) {
   if (!scareRig.ghostCache[type]) {
@@ -215,7 +226,7 @@ function triggerJumpScare(ghostType, opts = {}) {
   const mental = Math.min(SCARE_RULES.maxMentalDamage, Math.max(0, opts.mental == null ? 7 : opts.mental));
   state.game.mental = Math.max(SCARE_RULES.mentalFloor, state.game.mental - mental);
   state.fear = Math.max(state.fear, 0.98);
-  state.cheapScare = { type, ghost: getScareGhost(type), t: 0, dur: durMs / 1000, text: opts.text || '', shake: opts.shake == null ? 0.06 : opts.shake };
+  state.cheapScare = { type, ghost: getScareGhost(type), photo: scarePhotoFor(type, opts.photo), t: 0, dur: durMs / 1000, text: opts.text || '', shake: opts.shake == null ? 0.06 : opts.shake };
   state.director.cooldownUntil = now + SCARE_RULES.cooldownMs + durMs;
   state.director.jumpScares += 1; state.director.lastScareAt = now;
   state.director.lastGhost = type;
@@ -227,9 +238,33 @@ function triggerJumpScare(ghostType, opts = {}) {
   state._forceRender = true;
   return true;
 }
+// ---- v2.1.1 one-shot scare bookkeeping: a trigger that fired once NEVER fires again in the same playthrough
+// (kept both in the session Set and persisted in state.game.scareFired → saved through the server).
+function scareKeyOf(js) { return js.key || js.id || `${js.trigger}:${js.target}`; }
+function scareFiredList() {
+  const set = new Set(Array.isArray(state.game && state.game.scareFired) ? state.game.scareFired : []);
+  if (state.local && state.local.scareFired) for (const k of state.local.scareFired) set.add(k);
+  return [...set];
+}
+function scareAlreadyFired(key) {
+  if (!key) return false;
+  if (state.local && state.local.scareFired && state.local.scareFired.has(key)) return true;
+  return !!(state.game && Array.isArray(state.game.scareFired) && state.game.scareFired.includes(key));
+}
+function markScareFired(key) {
+  if (!key) return;
+  if (!state.local.scareFired) state.local.scareFired = new Set();
+  state.local.scareFired.add(key);
+  if (!Array.isArray(state.game.scareFired)) state.game.scareFired = [];
+  if (!state.game.scareFired.includes(key)) state.game.scareFired.push(key);
+}
 function scheduleJumpScare(js, delayMs = 0) {
-  if (!js) return;
-  state.pendingScares.push({ at: performance.now() + delayMs, js });
+  if (!js) return false;
+  const key = scareKeyOf(js);
+  if (scareAlreadyFired(key)) return false; // already fired in this playthrough → never again
+  markScareFired(key);
+  state.pendingScares.push({ at: performance.now() + delayMs, js, key });
+  return true;
 }
 function processPendingScares(now) {
   if (!state.pendingScares.length) return;
@@ -248,25 +283,41 @@ function updateCheapScare(dt) {
   sc.t += Math.min(0.25, dt);
   const p = Math.min(1, sc.t / sc.dur);
   const rig = scareRig, g = sc.ghost;
-  for (const k in rig.ghostCache) rig.ghostCache[k].root.visible = (rig.ghostCache[k] === g);
-  g.root.visible = true; g.root.position.set(0, 0, 0);
-  g.root.rotation.set(0, 0, 0);
-  const headY = g.headY;
-  const rush = Math.pow(p, 1.5);
-  const dist = 1.35 - 1.02 * rush; // 1.35m → 0.33m (face fills the frame)
+  for (const k in rig.ghostCache) rig.ghostCache[k].root.visible = false;
+  g.root.visible = false; // v2.1.1 — the low-poly face is fully replaced by the real photo close-up
+  const photoName = sc.photo || scarePhotoFor(sc.type);
+  const photo = rig.photo;
+  if (!photo.userData.geoAspect) photo.userData.geoAspect = GHOST_PHOTO_ASPECT.closeup;
+  if (rig.photoName !== photoName) { setPhotoFaceTexture(photo, photoName); rig.photoName = photoName; }
+  const flip = photoName === 'upside'; // ghost_upside → flipped upside-down spin while lunging
+  photo.visible = true;
+  // stutter rush: dead-freeze holds between sudden jerky lunges, 1.42m → 0.28m
+  const freeze = p < 0.10 || (p > 0.24 && p < 0.32) || (p > 0.48 && p < 0.55) || (p > 0.72 && p < 0.78);
+  let rush;
+  if (p < 0.10) rush = 0;
+  else if (p < 0.24) rush = 0.14 + (p - 0.10) / 0.14 * 0.12;
+  else if (p < 0.32) rush = 0.26;
+  else if (p < 0.48) rush = 0.42 + (p - 0.32) / 0.16 * 0.16;
+  else if (p < 0.55) rush = 0.58;
+  else if (p < 0.72) rush = 0.72 + (p - 0.55) / 0.17 * 0.12;
+  else if (p < 0.78) rush = 0.84;
+  else rush = 0.84 + Math.pow((p - 0.78) / 0.22, 1.2) * 0.16;
+  const dist = 1.42 - 1.14 * rush; // 1.42m → 0.28m (face fills / overflows the frame)
   const snap = Math.sin(sc.t * 34) * 0.16 * (1 - p * 0.4) + Math.sin(sc.t * 19) * 0.08;
-  g.headPivot.rotation.z = snap + p * 0.28;
-  g.headPivot.rotation.x = -0.05 - p * 0.16;
-  g.headPivot.rotation.y = Math.sin(sc.t * 27) * 0.18 * (1 - p);
-  g.setJaw(0.55 + p * 0.4 + Math.sin(sc.t * 31) * 0.12);
-  g.root.rotation.y = Math.sin(sc.t * 41) * 0.08 + (sc.type === 'mirror' || sc.type === 'longhair' ? Math.sin(sc.t * 23) * 0.05 : 0);
-  g.update(dt, sc.t * 3, { phase: sc.t * 4 });
+  const twitch = Math.floor(sc.t * 16) % 2 ? 0.09 : -0.07;
+  const dir = Math.sin(sc.t * 11) > 0 ? 1 : -1;
+  const roll = (flip ? Math.PI : 0) + snap + p * 0.26 * dir + twitch * (0.4 + p);
+  photo.position.set((Math.random() - 0.5) * 0.008, (Math.random() - 0.5) * 0.008 + Math.sin(sc.t * 31) * 0.01, 0);
+  photo.rotation.set(Math.sin(sc.t * 23) * 0.10 * (0.4 + p), Math.sin(sc.t * 27) * 0.18 * (1 - p) + twitch * 0.35, roll);
+  const aspect = GHOST_PHOTO_ASPECT[photoName] || 1;
+  const size = rig.photoBase * (freeze ? 0.965 : 1 + Math.sin(sc.t * 42) * 0.025);
+  photo.scale.set(size, size * (photo.userData.geoAspect || aspect) / aspect, size);
   const cam = rig.camera;
-  cam.fov = 46 - rush * 9; cam.updateProjectionMatrix();
-  const sh = sc.shake * (0.4 + rush);
-  cam.position.set((Math.random() - 0.5) * sh, headY + (Math.random() - 0.5) * sh, dist);
-  cam.up.set(Math.sin(sc.t * 55) * 0.12 * (1 - p * 0.5), 1, 0);
-  cam.lookAt((Math.random() - 0.5) * sh * 0.6, headY - 0.015 + (Math.random() - 0.5) * sh * 0.6, 0);
+  cam.fov = 46 - rush * 10; cam.updateProjectionMatrix();
+  const sh = sc.shake * (0.35 + rush) * (freeze ? 0.55 : 1);
+  cam.position.set((Math.random() - 0.5) * sh, (Math.random() - 0.5) * sh, dist);
+  cam.up.set(Math.sin(sc.t * 55) * 0.16 * (1 - p * 0.4) + (flip ? Math.sin(sc.t * 9) * 0.22 : 0), 1, 0);
+  cam.lookAt((Math.random() - 0.5) * sh * 0.6, (Math.random() - 0.5) * sh * 0.6, 0);
   rig.key.intensity = 26 + Math.sin(sc.t * 60) * 14 + p * 12;
   rig.rim.intensity = 24 + Math.sin(sc.t * 47 + 1) * 12;
   rig.red.intensity = 10 + p * 180 + Math.sin(sc.t * 52) * 20;
@@ -278,6 +329,7 @@ function updateCheapScare(dt) {
   if (p >= 1) {
     state.cheapScare = null;
     for (const k in rig.ghostCache) rig.ghostCache[k].root.visible = false;
+    rig.photo.visible = false;
     cam.up.set(0, 1, 0); cam.fov = 72; cam.updateProjectionMatrix();
     const s = $('scare'); if (s) { s.classList.add('hidden'); s.classList.remove('cheap'); }
     $('scare-text').textContent = '';
@@ -289,43 +341,80 @@ function updateCheapScare(dt) {
 // ---- ambient director: flashlight flickers that end in a face, and frequent distant/behind/window ghost peeks in every zone (all non-lethal)
 const WINDOW_PEEK_SPOTS = { classroom: [-19.0, -4.6], infirmary: [2.8, -8.9], science: [69.0, -8.85], library: [84.0, -8.3], music: [151.6, -8.7], broadcast: [166.2, -6.95] };
 const BEHIND_PEEK_GHOSTS = ['longhair', 'necksnap', 'student', 'mirror', 'underbed', 'child'];
+// v2.1.1 — abnormal postures: not every apparition walks upright. Each peek rolls a stance + a broken motion pattern.
+const PEEK_POSES = ['stand', 'stand', 'upside_ceiling', 'upside_ceiling', 'doorframe_hang', 'crawl_floor', 'crawl_floor', 'lean_wall', 'bent_spine'];
+const HANG_POSES = ['upside_ceiling', 'doorframe_hang'];
+const PEEK_HANG_Y = { upside_ceiling: 2.5, doorframe_hang: 2.28 };
+const PEEK_STEP = { stand: 0.24, crawl_floor: 0.66, upside_ceiling: 0.36, doorframe_hang: 0.36, lean_wall: 0.3, bent_spine: 0.3 };
 function startPeek(now, opts = {}) {
+  if (opts.key && !opts.debug && scareAlreadyFired(opts.key)) return false; // one-shot per trigger/zone
   const p = state.player; const z = zoneAt(p.x, p.z) || state.game.zone;
   const pool = ZONE_PEEK_GHOSTS[z] || ['longhair'];
   let type = pool[Math.floor(Math.random() * pool.length)];
-  let x = 0, zz = 0, placed = false;
+  let pose = opts.pose || PEEK_POSES[Math.floor(Math.random() * PEEK_POSES.length)];
+  let x = 0, zz = 0, placed = false, wallSide = 0;
+  const wallNear = (tx, tz) => {
+    const dd = 0.72;
+    if (!isWalkable(tx + dd, tz, state.game, 0.06)) return 1;
+    if (!isWalkable(tx - dd, tz, state.game, 0.06)) return -1;
+    if (!isWalkable(tx, tz + dd, state.game, 0.06)) return 1;
+    if (!isWalkable(tx, tz - dd, state.game, 0.06)) return -1;
+    return 0;
+  };
   if (opts.behind) {
     if (!pool.includes(type)) type = BEHIND_PEEK_GHOSTS[Math.floor(Math.random() * BEHIND_PEEK_GHOSTS.length)];
     const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
     for (const dist of [2.9, 2.3, 3.5, 1.9]) { const tx = p.x + fx * dist, tz = p.z + fz * dist; if (isWalkable(tx, tz, state.game, 0.26) && zoneAt(tx, tz) === z) { x = tx; zz = tz; placed = true; break; } }
   }
-  if (!placed && !opts.behind && WINDOW_PEEK_SPOTS[z] && Math.random() < 0.3) {
+  if (opts.at) { x = opts.at[0]; zz = opts.at[1]; placed = true; }
+  if (!placed && opts.pose == null && WINDOW_PEEK_SPOTS[z] && Math.random() < 0.3) {
     const [wx, wz] = WINDOW_PEEK_SPOTS[z];
-    if (isWalkable(wx, wz, state.game, 0.26) && zoneAt(wx, wz) === z) { x = wx; zz = wz; placed = true; }
+    if (isWalkable(wx, wz, state.game, 0.26) && zoneAt(wx, wz) === z) { x = wx; zz = wz; placed = true; pose = 'stand'; }
   }
   if (!placed) {
-    const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
-    const tries = [];
-    for (const off of [0, 0.45, -0.45, 0.8, -0.8, 1.57, -1.57, 2.4, -2.4, Math.PI]) for (const dist of [6.2, 5.2, 4.4, 3.6, 3.0, 2.6]) tries.push([dist, off]);
-    for (const [dist, off] of tries) {
-      const ca = Math.cos(off), sa = Math.sin(off);
+    const isLean = pose === 'lean_wall' || pose === 'bent_spine';
+    const isCrawl = pose === 'crawl_floor';
+    const isHang = HANG_POSES.includes(pose);
+    const dists = isCrawl ? [5.4, 4.6, 3.8, 3.2] : isHang ? [4.8, 4.0, 3.2, 2.7] : [6.2, 5.2, 4.4, 3.6, 3.0, 2.6];
+    const offs = isHang ? [0, 0.35, -0.35, 0.7, -0.7] : [0, 0.45, -0.45, 0.8, -0.8, 1.57, -1.57, 2.4, -2.4, Math.PI];
+    let fallback = null;
+    outer: for (const off of offs) for (const dist of dists) {
       const dx = -Math.sin(p.yaw + off), dz = -Math.cos(p.yaw + off);
-      void ca; void sa; void fx; void fz;
       const tx = p.x + dx * dist, tz = p.z + dz * dist;
       if (Math.hypot(tx - p.x, tz - p.z) < 2.0) continue;
       if (!isWalkable(tx, tz, state.game, 0.26)) continue;
       if (zoneAt(tx, tz) !== z) continue;
-      x = tx; zz = tz; placed = true; break;
+      if (isLean) {
+        const side = wallNear(tx, tz);
+        if (!side) { if (!fallback) fallback = [tx, tz, 1]; continue; }
+        x = tx; zz = tz; wallSide = side; placed = true; break outer;
+      }
+      x = tx; zz = tz; placed = true; break outer;
     }
+    if (!placed && fallback) { x = fallback[0]; zz = fallback[1]; wallSide = fallback[2]; pose = 'bent_spine'; placed = true; }
   }
-  if (!placed) { state.director.nextPeekAt = now + 1800; return false; }
+  if (!placed) { return false; }
   const g = getPeekGhost(type);
-  state.peek = { type, g, t: 0, dur: opts.behind ? 1.5 : 1.7 + Math.random() * 0.9, x, z: zz, sx: x, sz: zz, dashT: 0, awayT: 0, alert: false, behind: !!opts.behind };
-  g.root.position.set(x, 0, zz);
+  if (opts.key && !opts.debug) markScareFired(opts.key);
+  const hangPhoto = HANG_POSES.includes(pose) ? 'upside' : null;
+  if (g.resetPose) g.resetPose();
+  if (g.setPhoto) g.setPhoto(hangPhoto || GHOST_PHOTO[type] || 'closeup');
+  if (g.setTall) g.setTall(pose === 'lean_wall' || pose === 'bent_spine');
+  g.root.rotation.order = 'YXZ';
+  state.peek = {
+    type, g, t: 0, dur: opts.behind ? 1.5 : 1.7 + Math.random() * 0.9, x, z: zz, sx: x, sz: zz,
+    pose, photo: g.photoName || hangPhoto || null, wallSide: wallSide || (Math.random() < 0.5 ? -1 : 1),
+    lean: 0.85 + Math.random() * 0.95, tiltX: (Math.random() - 0.5) * 0.5,
+    y: PEEK_HANG_Y[pose] || 0, phase: Math.random() * 10,
+    gaitT: 0.15 + Math.random() * 0.25, freezeT: 0, lungeT: 0, lungeDur: 0.13, lungeStep: PEEK_STEP[pose] || 0.3,
+    twitchBurst: 0.35, snapT: 0.3 + Math.random() * 0.5, snapHold: 0, snapDir: 1,
+    dashT: 0, awayT: 0, alert: false, behind: !!opts.behind
+  };
+  g.root.position.set(x, state.peek.y, zz);
   g.root.rotation.y = Math.atan2(p.x - x, p.z - zz);
   g.root.visible = true; g.setJaw(opts.behind ? 0.6 : 0.35);
   state.director.peeks += 1;
-  if (!opts.behind) state.director.nextPeekAt = now + SCARE_RULES.peekIntervalMs[0] + Math.random() * (SCARE_RULES.peekIntervalMs[1] - SCARE_RULES.peekIntervalMs[0]);
+  // v2.1.1: no periodic next-peek scheduling — peeks only come from event triggers (one-shot key)
   audio.whisper(1.3, 0.12);
   if (opts.behind) audio.stinger();
   return true;
@@ -333,6 +422,8 @@ function startPeek(now, opts = {}) {
 function endPeek(withStrike) {
   const pk = state.peek; if (!pk) return;
   pk.g.root.visible = false;
+  if (pk.g.resetPose) pk.g.resetPose();
+  if (pk.g.setPhoto) pk.g.setPhoto(GHOST_PHOTO[pk.type] || 'closeup');
   state.peek = null;
   if (withStrike) {
     state.game.mental = Math.max(SCARE_RULES.mentalFloor, state.game.mental - 3);
@@ -340,33 +431,103 @@ function endPeek(withStrike) {
     audio.childGiggle(0.08); audio.stinger();
   }
 }
+// v2.1.1 — abnormal stances applied to the peek ghost every frame (after ghost.update):
+// upside-down hanging (ceiling / door frame), floor crawl, wall-leaning bent spine, plus neck/limb spasms.
+function applyPeekPose(pk, t, dt) {
+  const g = pk.g, pose = pk.pose;
+  if (pk.snapHold > 0) pk.snapHold -= dt;
+  else { pk.snapT -= dt; if (pk.snapT <= 0) { pk.snapT = 0.35 + Math.random() * 0.8; pk.snapHold = 0.10 + Math.random() * 0.16; pk.snapDir = Math.random() < 0.5 ? -1 : 1; pk.twitchBurst = 0.22 + Math.random() * 0.18; } }
+  if (pk.twitchBurst > 0) pk.twitchBurst -= dt;
+  const burst = pk.twitchBurst > 0;
+  const jitter = Math.sin(t * 57 + pk.phase) * 0.12 + (burst ? Math.sin(t * 41) * 0.26 : 0);
+  const snapZ = pk.snapHold > 0 ? pk.snapDir * (0.55 + 0.3 * Math.sin(t * 22)) : 0;
+  const frozen = pk.freezeT > 0;
+  const hz = 0.10 + jitter + snapZ;
+  const hx = Math.sin(t * 23 + pk.phase) * 0.05 + (burst ? Math.sin(t * 33) * 0.1 : 0);
+  if (pose === 'upside_ceiling' || pose === 'doorframe_hang') {
+    g.root.position.set(pk.x, pk.y + Math.sin(t * 9 + pk.phase) * 0.02, pk.z);
+    // whole body hangs upside-down from the ceiling / door frame; the upside photo face reads correctly inverted
+    g.root.rotation.x = Math.sin(t * 7 + pk.phase) * 0.07;
+    g.root.rotation.z = Math.PI + (frozen ? 0.10 * pk.wallSide : 0) + Math.cos(t * 13) * 0.05 + (burst ? Math.sin(t * 45) * 0.06 : 0);
+    g.headPivot.rotation.z = hz * 0.9;
+    g.headPivot.rotation.x = 0.22 + Math.sin(t * 19 + pk.phase) * 0.16;
+    if (g.photoFace) g.photoFace.rotation.z = Math.PI;
+  } else if (pose === 'crawl_floor') {
+    // sprawled flat on the floor (head ~0.45m high), face craned up at the player, limbs twitching as it scuttles
+    g.root.position.set(pk.x, 0.29 + Math.abs(Math.sin(t * 15 + pk.phase)) * 0.03 + (burst ? Math.sin(t * 47) * 0.02 : 0), pk.z);
+    g.root.rotation.x = 1.42 + Math.sin(t * 11) * 0.05;
+    g.root.rotation.z = Math.sin(t * 26 + pk.phase) * 0.07 + (frozen ? 0.12 * pk.wallSide : 0);
+    g.headPivot.rotation.x = -0.86 + Math.sin(t * 21 + pk.phase) * 0.16 + (burst ? Math.sin(t * 53) * 0.2 : 0);
+    g.headPivot.rotation.z = hz * 1.1;
+    if (g.photoFace) g.photoFace.rotation.z = 0;
+  } else if (pose === 'lean_wall' || pose === 'bent_spine') {
+    // torso + neck bent sideways (49°–109°) leaning out of a wall corner / doorway edge
+    const grow = smooth01(pk.t / 0.42);
+    const s = pk.wallSide;
+    g.root.position.set(pk.x, 0, pk.z);
+    g.root.rotation.x = pk.tiltX * grow;
+    g.root.rotation.z = s * pk.lean * grow + (frozen ? 0.09 * s : 0) + Math.sin(t * 29) * 0.035;
+    g.headPivot.rotation.z = -s * (0.5 + 0.3 * grow) + hz;
+    g.headPivot.rotation.x = 0.14 + hx;
+    if (g.photoFace) g.photoFace.rotation.z = s * pk.lean * grow * 0.35;
+  } else {
+    g.root.position.set(pk.x, 0, pk.z);
+    g.root.rotation.x = 0;
+    g.root.rotation.z = (frozen ? 0.07 * pk.wallSide : 0) + Math.sin(t * 31 + pk.phase) * 0.025 + (burst ? Math.sin(t * 51) * 0.04 : 0);
+    g.headPivot.rotation.z = 0.14 + hz;
+    g.headPivot.rotation.x = hx;
+    if (g.photoFace) g.photoFace.rotation.z = 0;
+  }
+}
 function updatePeek(dt, t) {
   const pk = state.peek; if (!pk) return;
   pk.t += dt;
   const p = state.player;
-  const dx = p.x - pk.x, dz = p.z - pk.z, dd = Math.hypot(dx, dz) || 1;
-  const g = pk.g;
-  g.root.rotation.y = Math.atan2(dx, dz);
-  g.setJaw(0.35 + Math.sin(pk.t * 9) * 0.2 + (pk.alert ? 0.3 : 0));
-  // grotesque head snaps & tilts, then a sudden dash right at the player
-  const snapPhase = pk.t % 0.9;
-  g.headPivot.rotation.z = (snapPhase > 0.62 ? Math.sign(Math.sin(pk.t * 13)) * 0.85 : 0.12) + Math.sin(pk.t * 3) * 0.05;
-  g.headPivot.rotation.x = snapPhase > 0.7 ? 0.28 : 0.02;
-  g.update(dt, t, { phase: t });
-  const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
-  const tx = pk.x - p.x, tz = pk.z - p.z, td = Math.hypot(tx, tz) || 1;
-  const facing = (tx / td) * fx + (tz / td) * fz;
-  if (facing < 0.2) pk.awayT += dt; else pk.awayT = 0;
+  let dx = p.x - pk.x, dz = p.z - pk.z, dd = Math.hypot(dx, dz) || 1;
+  const g = pk.g, pose = pk.pose;
+  g.root.rotation.y = Math.atan2(dx, dz) + (pk.freezeT > 0 ? 0.30 * pk.wallSide : 0);
   const remain = pk.dur - pk.t;
-  if (remain < 0.42) {
-    // sudden rush: closes 2.2m
-    pk.dashT += dt;
-    const k = Math.min(1, pk.dashT / 0.34);
-    const nx = pk.x + (dx / dd) * 2.2 * k * dt * 3.1, nz = pk.z + (dz / dd) * 2.2 * k * dt * 3.1;
-    if (isWalkable(nx, nz, state.game, 0.26)) { pk.x = nx; pk.z = nz; }
-    g.root.position.set(pk.x, 0, pk.z);
-    if (!pk.alert) { pk.alert = true; audio.stinger(); audio.whisper(0.8, 0.18); state.fear = Math.max(state.fear, 0.8); }
+  const minGap = pose === 'crawl_floor' ? 1.55 : (pose === 'upside_ceiling' || pose === 'doorframe_hang') ? 1.35 : 1.1;
+  // broken motion: ~0.1s dead freeze → sudden lunge (stutter / stop-motion advance), never a smooth glide
+  if (pk.freezeT > 0) pk.freezeT -= dt;
+  else if (pk.lungeT > 0) {
+    pk.lungeT -= dt;
+    if (dd > minGap) {
+      const st = (pk.lungeStep / pk.lungeDur) * Math.min(dt, 0.05);
+      const nx = pk.x + (dx / dd) * st, nz = pk.z + (dz / dd) * st;
+      if (isWalkable(nx, nz, state.game, 0.26)) { pk.x = nx; pk.z = nz; }
+    }
+  } else if (remain > 0.42 && !pk.alert) {
+    pk.gaitT -= dt;
+    if (pk.gaitT <= 0) {
+      pk.freezeT = 0.09 + Math.random() * 0.07;
+      pk.lungeT = pk.lungeDur = 0.12 + Math.random() * 0.05;
+      pk.lungeStep = (PEEK_STEP[pose] || 0.26) * (0.8 + Math.random() * 0.5);
+      if (pose === 'stand' || pose === 'lean_wall' || pose === 'bent_spine') pk.lungeStep *= 0.6;
+      pk.gaitT = pose === 'crawl_floor' ? 0.20 + Math.random() * 0.12 : 0.34 + Math.random() * 0.3;
+      pk.twitchBurst = 0.24;
+    }
   }
+  dx = p.x - pk.x; dz = p.z - pk.z; dd = Math.hypot(dx, dz) || 1;
+  const tx = pk.x - p.x, tz = pk.z - p.z, td = Math.hypot(tx, tz) || 1;
+  const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
+  const facing = ((tx / td) * fx + (tz / td) * fz);
+  if (facing < 0.2) pk.awayT += dt; else pk.awayT = 0;
+  // final sharp lunge right before it vanishes (non-lethal)
+  if (remain < 0.42 && !pk.alert) { pk.alert = true; audio.stinger(); audio.whisper(0.8, 0.18); state.fear = Math.max(state.fear, 0.8); }
+  if (pk.alert && remain > 0.05) {
+    pk.dashT += dt;
+    const sp = (pose === 'crawl_floor' ? 5.5 : 3.6) * Math.min(1, pk.dashT / 0.2);
+    if (dd > minGap) {
+      const st = sp * dt;
+      const nx = pk.x + (dx / dd) * st, nz = pk.z + (dz / dd) * st;
+      if (isWalkable(nx, nz, state.game, 0.26)) { pk.x = nx; pk.z = nz; }
+    }
+  }
+  g.setJaw(0.35 + Math.sin(pk.t * 9) * 0.2 + (pk.alert ? 0.3 : 0) + (pose === 'crawl_floor' ? 0.25 : 0));
+  g.update(dt, t, { phase: t });
+  g.root.rotation.order = 'YXZ';
+  applyPeekPose(pk, t, dt);
   if (pk.t >= pk.dur || pk.awayT > 0.5) endPeek(!pk.alert && pk.t > 0.6);
 }
 function updateDirector(dt, t, now) {
@@ -374,33 +535,37 @@ function updateDirector(dt, t, now) {
   if (state.cheapScare || state.mode !== 'play') return;
   updatePeek(dt, t);
   const chasing = Object.values(state.ghosts).some((g) => g.mode === 'chase');
-  // sudden turn-around peek: after turning ~180°+ quickly, a ghost is suddenly standing right where you turned to (non-lethal)
+  // v2.1.1 — EVENT-BASED ONLY. The old 7–13s periodic peek timer and 11–19s periodic flashlight-flicker timer are gone:
+  // nothing pops out on a fixed interval. A sudden ~180° turn-around summons a ghost ONCE per zone (one-shot key
+  // peek_turn:<zone>) and never again in the same playthrough.
   const yawNow = state.player.yaw;
   let dyaw = yawNow - state.director.lastYaw; dyaw = Math.atan2(Math.sin(dyaw), Math.cos(dyaw));
   state.director.lastYaw = yawNow;
   if (!state.peek) state.director.turnedAccum += Math.abs(dyaw);
   if (state.director.turnedAccum > 12) state.director.turnedAccum = 12;
-  if (!state.peek && !chasing && now >= state.director.nextTurnPeekAt && state.director.turnedAccum > 3.1) {
-    state.director.turnedAccum = 0; state.director.nextTurnPeekAt = now + 8000 + Math.random() * 5000;
-    if (startPeek(now, { behind: true })) toast('…뒤를 돌아보니, 눈앞에 서 있다.', 1800);
+  if (!state.peek && !chasing && state.director.turnedAccum > 3.1) {
+    const z = zoneAt(state.player.x, state.player.z) || state.game.zone || 'lobby';
+    const key = 'peek_turn:' + z;
+    state.director.turnedAccum = 0;
+    if (!scareAlreadyFired(key) && startPeek(now, { behind: true, key })) {
+      toast('…뒤를 돌아보니, 눈앞에 서 있다.', 1800);
+    }
   }
-  // ambient peeks
-  if (!state.peek && !chasing && now >= state.director.nextPeekAt) startPeek(now);
-  // flashlight flicker → face when the light comes back
+  // scripted flashlight flicker (only if an event explicitly starts state.local.flicker) → one-shot face when light returns
   const fl = state.local.flicker;
   if (fl) {
     fl.t -= dt;
     if (fl.t <= 0) {
       state.local.flicker = null;
-      const pool = ZONE_PEEK_GHOSTS[zoneAt(state.player.x, state.player.z) || 'lobby'] || ['longhair'];
-      const type = pool[Math.floor(Math.random() * pool.length)];
-      triggerJumpScare(type, { durMs: 950, text: '…불이 켜지자 눈앞에 —', mental: 6 });
-      state.director.nextFlickerAt = now + 11000 + Math.random() * 8000;
+      const z = zoneAt(state.player.x, state.player.z) || state.game.zone || 'lobby';
+      const key = 'flicker:' + z;
+      if (!scareAlreadyFired(key)) {
+        const pool = ZONE_PEEK_GHOSTS[z] || ['longhair'];
+        const type = pool[Math.floor(Math.random() * pool.length)];
+        markScareFired(key);
+        triggerJumpScare(type, { durMs: 950, text: '…불이 켜지자 눈앞에 —', mental: 6 });
+      }
     }
-  } else if (!state.peek && !chasing && now >= state.director.nextFlickerAt) {
-    state.local.flicker = { t: 1.35 };
-    audio.flickerBuzz ? audio.flickerBuzz() : audio.noiseBurst({ dur: 0.5, type: 'bandpass', freq: 1800, q: 2, vol: 0.08 });
-    state.director.nextFlickerAt = now + 999999; // rescheduled when it ends
   }
 }
 
@@ -594,6 +759,7 @@ async function sendAction(action) {
   if (['sync', 'checkpoint', 'pickup', 'openDoor', 'stairs', 'p1swap', 'puzzlePick', 'puzzleCode', 'puzzleShelf', 'finale'].includes(action.type)) {
     payload.playSeconds = Math.round(state.game.playSeconds);
     payload.mental = Math.round(state.game.mental);
+    payload.scareFired = scareFiredList(); // v2.1.1 — persist one-shot scare log with the save
   }
   let r;
   try { r = await api(`/api/session/${encodeURIComponent(token)}/action`, { method: 'POST', body: JSON.stringify(payload) }); }
@@ -656,11 +822,12 @@ function resetAllGhosts() {
 // ============================================================ flow
 async function startNewGame(skipOpening = false) {
   try { fadeTo(0, 0); await createSession(); } catch (e) { toast('서버에 연결할 수 없다. 잠시 후 다시 시도해라.', 5000); return; }
-  state.local = { curtainOpened: false, mirrorStage: 0, p1Selected: null, anomaly: false, stairStage: 0, stairYawStart: 0, seenSpecials: {}, readLog: false, annTimer: 8, hintT: 0, lastZone: null, pickupTimes: {}, teacherWarned: false, ambientT: 3 };
+  state.local = { curtainOpened: false, mirrorStage: 0, p1Selected: null, anomaly: false, stairStage: 0, stairYawStart: 0, seenSpecials: {}, readLog: false, annTimer: 8, hintT: 0, lastZone: null, pickupTimes: {}, teacherWarned: false, ambientT: 3, scareFired: new Set() };
   state.cheapScare = null; state.peek = null; state.pendingScares = [];
-  state.director = { nextFlickerAt: performance.now() + 9000, nextPeekAt: performance.now() + 4200, cooldownUntil: 0, jumpScares: 0, peeks: 0, lastScareAt: 0, turnScareDone: false, flashScareDone: new Set(), doorScaresDone: new Set(), specialScaresDone: new Set(), lastYaw: 0, turnedAccum: 0, nextTurnPeekAt: performance.now() + 7000 };
+  state.director = { nextFlickerAt: 0, nextPeekAt: 0, cooldownUntil: 0, jumpScares: 0, peeks: 0, lastScareAt: 0, turnScareDone: false, flashScareDone: new Set(), doorScaresDone: new Set(), specialScaresDone: new Set(), lastYaw: 0, turnedAccum: 0, nextTurnPeekAt: 0 };
   state.visited = new Set(); state.fear = 0; state.lastCueIdx = -1;
   applyServerState(createInitialState());
+  state.local.scareFired = new Set(Array.isArray(state.game.scareFired) ? state.game.scareFired : []);
   state.player.stamina = 100; state.player.hidden = null; state.player.pitch = 0;
   resetAllGhosts(); school.setBasementLights(true); school.setStairShadows(0); school.setCurtain(false); school.setMirrorGaze(0);
   if (skipOpening) await afterOpening(); else startOpening();
@@ -749,11 +916,12 @@ async function resumeGame() {
   try {
     const data = await resumeSession();
     if (!data) { toast('이어할 세이브가 없다.'); return; }
-    state.local = { curtainOpened: !!(data.state.flags && data.state.flags.curtainOpened), mirrorStage: 0, p1Selected: null, anomaly: !!data.state.clues?.includes('note_dark'), stairStage: 0, stairYawStart: 0, seenSpecials: {}, readLog: false, annTimer: 8, hintT: 0, lastZone: null, pickupTimes: {}, teacherWarned: false, ambientT: 3 };
+    state.local = { curtainOpened: !!(data.state.flags && data.state.flags.curtainOpened), mirrorStage: 0, p1Selected: null, anomaly: !!data.state.clues?.includes('note_dark'), stairStage: 0, stairYawStart: 0, seenSpecials: {}, readLog: false, annTimer: 8, hintT: 0, lastZone: null, pickupTimes: {}, teacherWarned: false, ambientT: 3, scareFired: new Set() };
     state.visited = new Set([data.state.zone]);
     state.cheapScare = null; state.peek = null; state.pendingScares = [];
-    state.director = { nextFlickerAt: performance.now() + 8000, nextPeekAt: performance.now() + 4000, cooldownUntil: 0, jumpScares: 0, peeks: 0, lastScareAt: 0, turnScareDone: false, flashScareDone: new Set(), doorScaresDone: new Set(), specialScaresDone: new Set(), lastYaw: state.player.yaw, turnedAccum: 0, nextTurnPeekAt: performance.now() + 7000 };
+    state.director = { nextFlickerAt: 0, nextPeekAt: 0, cooldownUntil: 0, jumpScares: 0, peeks: 0, lastScareAt: 0, turnScareDone: false, flashScareDone: new Set(), doorScaresDone: new Set(), specialScaresDone: new Set(), lastYaw: state.player.yaw, turnedAccum: 0, nextTurnPeekAt: 0 };
     applyServerState(normalizeState(data.state));
+    state.local.scareFired = new Set(Array.isArray(state.game.scareFired) ? state.game.scareFired : []);
     state.player.stamina = 100; state.player.pitch = 0; state.player.hidden = null;
     resetAllGhosts(); school.setBasementLights(!data.state.flags?.finaleSeen); school.setStairShadows(0); school.setCurtain(state.local.curtainOpened); school.setMirrorGaze(0);
     fadeTo(0, 200); setMode('play'); updateHud(); lastTime = performance.now();
@@ -1402,6 +1570,30 @@ function noiseEvent(x, z, radius) {
   }
 }
 function showLurkerSpook() { /* handled in events */ }
+// v2.1.1 — broken locomotion for the main ghosts: ~0.1s dead freeze → sudden lunge (stutter/stop-motion advance).
+// Returns a speed multiplier for this frame (0 while frozen, >1 during the lunge).
+function ghostStutter(g, dt, intensity = 1) {
+  if (g.freezeT > 0) { g.freezeT -= dt; return 0; }
+  if (g.lungeT > 0) { g.lungeT -= dt; return 1 + 1.35 * intensity; }
+  g.gaitT = (g.gaitT == null ? 0.4 + Math.random() * 0.8 : g.gaitT) - dt;
+  if (g.gaitT <= 0) {
+    g.gaitT = (0.9 + Math.random() * 1.2) / Math.max(0.4, intensity);
+    g.freezeT = 0.10 + Math.random() * 0.08;
+    g.lungeT = 0.16 + Math.random() * 0.12;
+    g.spasmT = 0.35;
+  }
+  return 1;
+}
+// v2.1.1 — grotesque posture: spine tilted off-axis, neck snapped sideways in spasms (applied after ghost.update).
+function ghostBrokenPosture(g, t, dt, lean = 0.16, neck = 0.1) {
+  if (g.spasmT > 0) g.spasmT -= dt;
+  const spasm = g.spasmT > 0 ? Math.sin(t * 49) * 0.26 : 0;
+  const snapHold = Math.sin(t * 0.85 + g.z) > 0.93 ? 0.7 * Math.sign(Math.sin(t * 5.3)) : 0;
+  g.g.root.rotation.x = 0;
+  g.g.root.rotation.z = Math.sin(t * 4.3 + g.x) * lean * 0.45 + Math.sin(t * 27) * lean * 0.3 + spasm * 0.45;
+  g.g.headPivot.rotation.z += Math.sin(t * 38) * neck * 0.5 + spasm + snapHold;
+  g.g.headPivot.rotation.x += Math.sin(t * 31) * neck * 0.3;
+}
 
 function updateGhosts(dt, t) {
   const st = state.game, p = state.player;
@@ -1416,6 +1608,8 @@ function updateGhosts(dt, t) {
     if (id === 'teacher') {
       if (st.puzzles.p1.solved) { setGhostHidden(g); continue; }
       gh.root.visible = true; gh.root.position.set(GHOST_DEFS.teacher.spawn[0], 0, GHOST_DEFS.teacher.spawn[1]); gh.root.rotation.y = 0;
+      gh.root.rotation.x = 0;
+      gh.root.rotation.z = Math.sin(t * 0.55) * 0.1 + (g.snapT > 0 ? 0.10 * Math.sign(Math.sin(t * 11)) : 0) + Math.sin(t * 27) * 0.02;
       const lookYaw = d < 12 ? Math.atan2(p.x - g.x, p.z - g.z) : 0;
       gh.update(dt, t, { lookAtYaw: Math.max(-1.1, Math.min(1.1, lookYaw)), phase: 0.4 });
       gh.setJaw(0.1);
@@ -1443,6 +1637,7 @@ function updateGhosts(dt, t) {
     // ================= UNDERBED (lurker, scripted display)
     if (id === 'underbed') {
       gh.root.visible = true; gh.root.position.set(g.x, 0, g.z); gh.root.rotation.y = g.yaw;
+      gh.root.rotation.x = 0; gh.root.rotation.z = Math.sin(t * 13 + g.x) * 0.08 + (Math.sin(t * 1.7) > 0.95 ? 0.35 : 0);
       gh.setJaw(0.3 + Math.sin(t * 5) * 0.1); gh.update(dt, t, { phase: t });
       continue;
     }
@@ -1451,6 +1646,7 @@ function updateGhosts(dt, t) {
     if (id === 'mirror') {
       if (g.mode === 'mirrorReflect') {
         gh.root.visible = true; gh.root.position.set(g.x, 0, g.z); gh.root.rotation.y = Math.atan2(p.x - g.x, p.z - g.z);
+        gh.root.rotation.x = 0; gh.root.rotation.z = 0;
         gh.setJaw(0.35); gh.update(dt, t, { phase: t * 2 });
         continue;
       }
@@ -1464,7 +1660,7 @@ function updateGhosts(dt, t) {
       if (!p.hidden) {
         const dx = p.x - g.x, dz = p.z - g.z, dd = Math.hypot(dx, dz) || 1;
         if (dd > 0.8) {
-          const step = 3.55 * dt;
+          const step = 3.55 * dt * ghostStutter(g, dt, 1);
           const res = moveWithCollision(st, g.x, g.z, (dx / dd) * step, (dz / dd) * step, 0.28, 0.06);
           if (Math.hypot(res.x - g.x, res.z - g.z) < step * 0.2) g.stuck += dt; else g.stuck = Math.max(0, g.stuck - dt);
           g.x = res.x; g.z = res.z;
@@ -1475,6 +1671,7 @@ function updateGhosts(dt, t) {
       gh.root.visible = true; gh.root.position.set(g.x, 0, g.z); gh.root.rotation.y = g.yaw;
       gh.setJaw(0.55 + Math.sin(t * 10) * 0.25); gh.headPivot.rotation.z = Math.sin(t * 18) * 0.08;
       gh.update(dt, t, { lookAtYaw: 0, phase: g.chaseTime * 2 });
+      ghostBrokenPosture(g, t, dt, 0.26, 0.22);
       g.stepT -= dt; if (g.stepT <= 0) { g.stepT = 0.34; audio.ghostStep(0.2); }
       g.whisperT -= dt; if (g.whisperT <= 0) { g.whisperT = 1.6 + Math.random() * 1.6; if (Math.random() < 0.4) audio.childGiggle(0.07); else audio.whisper(1.0, 0.16); }
       if (g.mode === 'chase' && !p.hidden && d < 1.05 && state.mode === 'play') { catchPlayer('mirror'); return; }
@@ -1484,6 +1681,7 @@ function updateGhosts(dt, t) {
     // ================= TUBE (deceiver)
     if (id === 'tube') {
       gh.root.visible = true; gh.root.position.set(g.x, 0, g.z); gh.root.rotation.y = Math.atan2(p.x - g.x, p.z - g.z);
+      gh.root.rotation.x = 0; gh.root.rotation.z = Math.sin(t * 11 + g.x) * 0.07;
       gh.setJaw(0.5 + Math.sin(t * 3) * 0.12); gh.update(dt, t, { phase: t * 0.6 });
       if (st.puzzles.p3.solved) { g.mode = 'idle'; continue; }
       if (zone !== 'science' || p.hidden) { g.lookTimer = 0; continue; }
@@ -1535,7 +1733,7 @@ function updateGhosts(dt, t) {
         else {
           const wp = pat.points[g.wp]; const dx = wp[0] - g.x, dz = wp[1] - g.z, dd = Math.hypot(dx, dz);
           if (dd < 0.3) g.wp = (g.wp + 1) % pat.points.length;
-          else moveGhostToward(g, wp[0], wp[1], pat.speed * dt);
+          else moveGhostToward(g, wp[0], wp[1], pat.speed * dt * ghostStutter(g, dt, 0.55));
         }
       } else if (g.mode === 'search') {
         if (sees()) startChase(g, '사서가 나를 발견했다!');
@@ -1543,7 +1741,7 @@ function updateGhosts(dt, t) {
           const dd = Math.hypot(g.lastNoise.x - g.x, g.lastNoise.z - g.z);
           g.lostTimer += dt;
           if (dd < 0.5 || g.lostTimer > 4.5) { g.mode = 'patrol'; g.lostTimer = 0; audio.groan(0.07, 1.4); }
-          else moveGhostToward(g, g.lastNoise.x, g.lastNoise.z, 2.75 * dt);
+          else moveGhostToward(g, g.lastNoise.x, g.lastNoise.z, 2.75 * dt * ghostStutter(g, dt, 0.8));
         } else { g.mode = 'patrol'; }
       } else if (g.mode === 'chase') {
         g.chaseTime += dt;
@@ -1553,7 +1751,7 @@ function updateGhosts(dt, t) {
         if (g.lostTimer > 3.0 || g.chaseTime > 22) { g.mode = 'search'; g.lostTimer = 0; g.lastNoise = { x: p.x, z: p.z }; $('danger-vignette').classList.remove('hot'); audio.groan(0.1, 1.6); }
         else if (!p.hidden) {
           if (d > 0.95) {
-            const step = pat.chaseSpeed * dt;
+            const step = pat.chaseSpeed * dt * ghostStutter(g, dt, 1);
             const ox = g.x, oz = g.z;
             moveGhostToward(g, p.x, p.z, step);
             if (Math.hypot(g.x - ox, g.z - oz) < step * 0.2) g.stuck += dt; else g.stuck = Math.max(0, g.stuck - dt);
@@ -1569,6 +1767,7 @@ function updateGhosts(dt, t) {
       gh.setJaw(chasing ? 0.5 + Math.sin(t * 9) * 0.2 : 0.14);
       gh.headPivot.rotation.z = (chasing ? 0.14 : 0.14) + Math.sin(t * (chasing ? 16 : 3)) * (chasing ? 0.06 : 0.02);
       gh.update(dt, t, { lookAtYaw: chasing ? 0 : Math.max(-0.8, Math.min(0.8, Math.atan2(p.x - g.x, p.z - g.z) - g.yaw)), phase: g.wp });
+      ghostBrokenPosture(g, t, dt, chasing ? 0.24 : 0.1, chasing ? 0.22 : 0.07);
       g.stepT -= dt; if (g.stepT <= 0) { g.stepT = chasing ? 0.3 : 0.62; if (d < 12) audio.ghostStep(chasing ? 0.24 : 0.12); }
       g.whisperT -= dt; if (g.whisperT <= 0) { g.whisperT = 3 + Math.random() * 3; if (d < 9) audio.whisper(1.0, 0.1 + (9 - Math.min(d, 9)) / 9 * 0.14); }
       continue;
@@ -1592,12 +1791,12 @@ function updateGhosts(dt, t) {
         if (g.lastNoise) {
           const dd = Math.hypot(g.lastNoise.x - g.x, g.lastNoise.z - g.z);
           if (dd < 0.5 || g.lostTimer > 3.2) { g.mode = 'return'; }
-          else moveGhostToward(g, g.lastNoise.x, g.lastNoise.z, 2.4 * dt);
+          else moveGhostToward(g, g.lastNoise.x, g.lastNoise.z, 2.4 * dt * ghostStutter(g, dt, 0.6));
         } else g.mode = 'return';
       } else if (g.mode === 'return') {
         const dx = GHOST_DEFS.pianist.spawn[0] - g.x, dz = GHOST_DEFS.pianist.spawn[1] - g.z, dd = Math.hypot(dx, dz);
         if (dd < 0.35) { g.mode = 'idle'; g.noteT = 0.6; }
-        else moveGhostToward(g, GHOST_DEFS.pianist.spawn[0], GHOST_DEFS.pianist.spawn[1], 2.2 * dt);
+        else moveGhostToward(g, GHOST_DEFS.pianist.spawn[0], GHOST_DEFS.pianist.spawn[1], 2.2 * dt * ghostStutter(g, dt, 0.5));
       } else if (g.mode === 'chase') {
         g.chaseTime += dt;
         if (p.hidden || zone !== 'music') g.lostTimer += dt; else if (d > 13) g.lostTimer += dt; else g.lostTimer = Math.max(0, g.lostTimer - dt * 0.4);
@@ -1607,7 +1806,7 @@ function updateGhosts(dt, t) {
         else if (g.ignoreT > 1.1) { g.mode = 'search'; g.lostTimer = 0; g.lastNoise = { x: p.x, z: p.z }; $('danger-vignette').classList.remove('hot'); audio.whisper(1.2, 0.14); }
         else if (!p.hidden) {
           if (d > 0.95) {
-            const step = 3.3 * dt; const ox = g.x, oz = g.z;
+            const step = 3.3 * dt * ghostStutter(g, dt, 1); const ox = g.x, oz = g.z;
             moveGhostToward(g, p.x, p.z, step);
             if (Math.hypot(g.x - ox, g.z - oz) < step * 0.2) g.stuck += dt; else g.stuck = Math.max(0, g.stuck - dt);
             if (g.stuck > 1.8) { g.mode = 'search'; g.stuck = 0; g.lostTimer = 0; $('danger-vignette').classList.remove('hot'); }
@@ -1618,9 +1817,11 @@ function updateGhosts(dt, t) {
       }
       gh.root.visible = true; gh.root.position.set(g.x, 0, g.z); gh.root.rotation.y = g.yaw;
       const chasing = g.mode === 'chase';
+      if (!chasing) { gh.root.rotation.x = 0; gh.root.rotation.z = 0; }
       gh.setJaw(chasing ? 0.5 + Math.sin(t * 10) * 0.2 : 0.16);
       gh.headPivot.rotation.z = 0.18 + (chasing ? 0.1 : 0) + Math.sin(t * (chasing ? 15 : 2)) * 0.05;
       gh.update(dt, t, { lookAtYaw: 0, phase: g.wp });
+      if (chasing) ghostBrokenPosture(g, t, dt, 0.24, 0.22);
       g.stepT -= dt; if (g.stepT <= 0) { g.stepT = chasing ? 0.3 : 0.7; if (chasing && d < 12) audio.ghostStep(0.22); }
       if (chasing && Math.random() < dt * 0.9) audio.pianoNote([3, 6, 9, 13][Math.floor(Math.random() * 4)], 0.16, 0.9);
       continue;
@@ -1630,6 +1831,7 @@ function updateGhosts(dt, t) {
     if (id === 'announcer') {
       const near = zone === 'broadcast' || (zone === 'stair3' && Math.abs(p.x - 167) < 9);
       gh.root.visible = near; gh.root.position.set(GHOST_DEFS.announcer.spawn[0], 0, GHOST_DEFS.announcer.spawn[1]); gh.root.rotation.y = 0;
+      gh.root.rotation.x = 0; gh.root.rotation.z = Math.sin(t * 2.1) * 0.12 + (Math.sin(t * 0.8) > 0.94 ? 0.28 : 0);
       gh.setJaw(0.1 + Math.sin(t * 4) * 0.04); gh.update(dt, t, { phase: t * 0.8 });
       school.setOnAir(near ? 1.6 + Math.sin(t * 6) * 0.5 : 0.9);
       if (zone === 'broadcast' || zone === 'stair3') {
@@ -2218,10 +2420,14 @@ async function boot() {
     raycastCenter: () => { const c = raycastCenterInteract(); return c ? { key: c.key, kind: c.kind, id: c.id, hold: c.hold } : null; },
     interactKeysAt: (x, y) => interactKeysAtScreen(x, y).map((e) => e.key),
     screenOfAnchor: (id) => { const v = school.anchors[id]; if (!v) return null; camera.updateMatrixWorld(); camera.matrixWorldInverse.copy(camera.matrixWorld).invert(); const p = v.clone().project(camera); return { x: (p.x * 0.5 + 0.5) * window.innerWidth, y: (-p.y * 0.5 + 0.5) * window.innerHeight, z: p.z }; },
-    getScare: () => ({ active: !!state.cheapScare, type: state.cheapScare ? state.cheapScare.type : null, p: state.cheapScare ? state.cheapScare.t / state.cheapScare.dur : 0, text: state.cheapScare ? state.cheapScare.text : '', jumpScares: state.director.jumpScares, peeks: state.director.peeks, lastGhost: state.director.lastGhost || null, mental: state.game.mental, pending: state.pendingScares.length, peekActive: !!state.peek, peekType: state.peek ? state.peek.type : null, flicker: !!state.local.flicker, mode: state.mode }),
+    getScare: () => ({ active: !!state.cheapScare, type: state.cheapScare ? state.cheapScare.type : null, photo: state.cheapScare ? (state.cheapScare.photo || null) : null, p: state.cheapScare ? state.cheapScare.t / state.cheapScare.dur : 0, text: state.cheapScare ? state.cheapScare.text : '', jumpScares: state.director.jumpScares, peeks: state.director.peeks, lastGhost: state.director.lastGhost || null, mental: state.game.mental, pending: state.pendingScares.length, peekActive: !!state.peek, peekType: state.peek ? state.peek.type : null, peekPose: state.peek ? state.peek.pose : null, peekPhoto: state.peek ? state.peek.photo : null, flicker: !!state.local.flicker, mode: state.mode }),
     triggerScare: (type, opts) => triggerJumpScare(type, opts || {}),
-    peekNow: (dur) => { const ok = startPeek(performance.now()); if (ok && dur) { state.peek.dur = dur; state.peek.auto = true; } return ok; },
-    peekInfo: () => { const pk = state.peek; if (!pk) return null; camera.updateMatrixWorld(); camera.matrixWorldInverse.copy(camera.matrixWorld).invert(); const v = pk.g.root.position.clone(); v.y = 1.0; const pr = v.project(camera); return { type: pk.type, x: pk.x, z: pk.z, t: pk.t, dur: pk.dur, alert: pk.alert, visible: pk.g.root.visible, inScene: !!pk.g.root.parent, screen: { x: (pr.x * 0.5 + 0.5) * innerWidth, y: (-pr.y * 0.5 + 0.5) * innerHeight, z: pr.z }, player: { x: state.player.x, z: state.player.z, yaw: state.player.yaw } }; },
+    peekNow: (dur, pose, at) => { const ok = startPeek(performance.now(), { ...(pose ? { pose } : {}), ...(at ? { at } : {}), debug: true }); if (ok) { if (dur) state.peek.dur = dur; state.peek.auto = true; } return ok; },
+    fireEventScare: (trigger, target) => { const js = scareFor(trigger, target); if (!js) return { fired: false, reason: 'no-scare' }; const key = scareKeyOf(js); const fired = scheduleJumpScare(js, 0); return { fired, key, already: !fired, jumpScares: state.director.jumpScares }; },
+    scareFiredList: () => scareFiredList(),
+    triggerFlicker: () => { state.local.flicker = { t: 0.25 }; },
+    peekInfo: () => { const pk = state.peek; if (!pk) return null; camera.updateMatrixWorld(); camera.matrixWorldInverse.copy(camera.matrixWorld).invert(); const v = new THREE.Vector3(); pk.g.headPivot.getWorldPosition(v); const headWorld = v.toArray(); v.y = Math.max(0.2, v.y); const pr = v.clone().project(camera); return { type: pk.type, pose: pk.pose, photo: pk.photo, x: pk.x, z: pk.z, t: pk.t, dur: pk.dur, alert: pk.alert, visible: pk.g.root.visible, inScene: !!pk.g.root.parent, rootPos: pk.g.root.position.toArray(), rootRot: [pk.g.root.rotation.x, pk.g.root.rotation.y, pk.g.root.rotation.z], headWorld, headRotZ: pk.g.headPivot.rotation.z, screen: { x: (pr.x * 0.5 + 0.5) * innerWidth, y: (-pr.y * 0.5 + 0.5) * innerHeight, z: pr.z }, player: { x: state.player.x, z: state.player.z, yaw: state.player.yaw } }; },
+    photoStatus: () => ghostPhotoStatus(),
     setDirectorTimer: (which, ms) => { state.director[which] = performance.now() + ms; },
     doorInfo: () => Object.fromEntries(Object.entries(school.doorObjects).map(([k, d]) => [k, { open: d.open, angle: d.angle, dir: d.dir }])),
     interactableKeysInScene: () => { const set = new Set(); school.root.traverse((o) => { const u = o.userData; if (u && u.interactKey) set.add(u.interactKey); if (u && u.interactKeys) for (const k of u.interactKeys) set.add(k); }); return [...set]; },
