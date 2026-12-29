@@ -252,6 +252,40 @@ export class HorrorAudio {
     this.tone({ type: 'square', f0: 180, f1: 40, dur: 0.8, vol: 0.22 });
     this.tone({ type: 'sine', f0: 70, f1: 28, dur: 1.4, vol: 0.5 });
   }
+  // v2.1.0 — piercing layered jump-scare shriek + sub-bass impact (used for every cheap scare and chase catch)
+  scream(vol = 1) {
+    if (!this.ensure()) return;
+    this.jumpscare();
+    for (const [f0, f1, d, v, ty, dl] of [[1680, 1020, 0.75, 0.2, 'sawtooth', 0], [1320, 760, 0.85, 0.16, 'square', 0.02], [2260, 1540, 0.5, 0.09, 'sawtooth', 0.04], [96, 30, 0.95, 0.36, 'sine', 0]]) {
+      this.tone({ type: ty, f0, f1, dur: d, vol: v * vol, delay: dl, attack: 0.003, toDelay: true });
+    }
+    this.noiseBurst({ dur: 0.5, type: 'bandpass', freq: 3200, q: 1.1, vol: 0.3 * vol });
+    this.noiseBurst({ dur: 0.16, type: 'lowpass', freq: 240, vol: 0.34 * vol, delay: 0.02 });
+  }
+  thunder(delay = 0) {
+    this.noiseBurst({ dur: 2.6, type: 'lowpass', freq: 200, freqEnd: 45, vol: 0.5, delay });
+    this.tone({ type: 'sine', f0: 46, f1: 24, dur: 2.4, vol: 0.4, delay, attack: 0.05 });
+    this.noiseBurst({ dur: 0.22, type: 'highpass', freq: 1800, vol: 0.16, delay });
+    this.noiseBurst({ dur: 1.2, type: 'bandpass', freq: 120, q: 0.8, vol: 0.22, delay: delay + 0.25 });
+  }
+  gateCreak() {
+    if (!this.ensure()) return;
+    const c = this.ctx, t = c.currentTime;
+    for (const [f0, f1, dl] of [[90, 160, 0], [210, 140, 0.35], [120, 190, 0.9]]) {
+      const o = c.createOscillator(); o.type = 'sawtooth';
+      o.frequency.setValueAtTime(f0, t + dl); o.frequency.linearRampToValueAtTime(f1, t + dl + 0.8);
+      const vib = c.createOscillator(); vib.frequency.value = 8 + Math.random() * 5; const vg = c.createGain(); vg.gain.value = 18; vib.connect(vg); vg.connect(o.frequency);
+      const f = c.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 520; f.Q.value = 6;
+      const g = c.createGain(); g.gain.setValueAtTime(0.0001, t + dl); g.gain.linearRampToValueAtTime(0.12, t + dl + 0.12); g.gain.exponentialRampToValueAtTime(0.0001, t + dl + 1.15);
+      o.connect(f); f.connect(g); g.connect(this.master);
+      o.start(t + dl); vib.start(t + dl); o.stop(t + dl + 1.2); vib.stop(t + dl + 1.2);
+    }
+    this.noiseBurst({ dur: 0.5, type: 'bandpass', freq: 300, q: 2, vol: 0.08, delay: 0.1 });
+  }
+  flickerBuzz() {
+    for (let i = 0; i < 6; i++) this.noiseBurst({ dur: 0.06, type: 'bandpass', freq: 1700 + Math.random() * 600, q: 4, vol: 0.06, delay: i * 0.2 });
+    this.tone({ type: 'square', f0: 118, f1: 112, dur: 0.9, vol: 0.035 });
+  }
   stinger() {
     this.tone({ type: 'sine', f0: 60, f1: 30, dur: 1.6, vol: 0.4 });
     this.noiseBurst({ dur: 0.7, type: 'lowpass', freq: 400, vol: 0.25 });

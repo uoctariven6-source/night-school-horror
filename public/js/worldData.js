@@ -1,4 +1,4 @@
-// 《없는 아이》 (THE MISSING CHILD) v2.0.0 — shared world definition & authoritative game rules.
+// 《없는 아이》 (THE MISSING CHILD) v2.1.0 — shared world definition & authoritative game rules.
 // Imported by the browser client, the Node server (validation / anti-cheat) and the test suite.
 // No DOM or three.js dependencies here on purpose.
 // 12 zones · 5 chapters · 6 puzzles · 8 ghosts · 3 floors + basement (laid out at X offsets, stairs teleport).
@@ -310,6 +310,7 @@ export const OBSTACLES = [
   { id: 'lib_shelf_high', zone: 'library', rect: [82.6, -9.85, 85.4, -9.2] },
   { id: 'lib_shelf_mid', zone: 'library', rect: [89.6, -9.85, 92.4, -9.2] },
   { id: 'lib_shelf_low', zone: 'library', rect: [82.6, -5.4, 85.6, -4.8] },
+  { id: 'lib_shelf_hide', zone: 'library', rect: [85.75, -6.6, 85.98, -5.4] },
   { id: 'lib_table', zone: 'library', rect: [88.2, -7.6, 90.4, -6.8] },
   { id: 'lib_desk', zone: 'library', rect: [89.6, -4.6, 91.4, -3.8] },
   // ---------- 3F corridor (stair3)
@@ -394,38 +395,50 @@ function roomWalls(ox, rect, floor, h, doorGaps, side) {
   return w;
 }
 
+// Doorway gaps are derived from DOORS so corridor walls AND room walls always leave the exact same opening.
+// (v2.0.0 bug: room walls were emitted without gaps, so an opened door still showed a wall 15cm behind the leaf.)
+function doorGap(id, ox = 0) { const d = DOORS.find((x) => x.id === id); return d ? (d.orientation === 'x' ? [[d.doorway[0] - ox, d.doorway[2] - ox]] : [[d.doorway[1] - ox, d.doorway[3] - ox]]) : []; }
+function doorGaps(ids, ox = 0) { return ids.flatMap((id) => doorGap(id, ox)); }
+// Full-width corridor-facing wall gap of a room plus its exact doorway rectangle (for sightline tests & threshold floors).
+export const DOOR_CLEARANCES = DOORS.map((d) => ({
+  id: d.id, zone: d.zone, floor: floorAt(d.center[0]), orientation: d.orientation,
+  opening: d.orientation === 'x' ? [d.doorway[0], d.center[1], d.doorway[2], d.center[1]] : [d.center[0], d.doorway[1], d.center[0], d.doorway[3]],
+  rect: d.doorway
+}));
+
 export const WALLS = (() => {
   const W = [];
   const h = 3.4, hb = 2.8;
   // ===== 1F (ox 0)
-  W.push(...gappedLine(0, -2, 'x', -20.15, 20.15, [[-16.8, -15.2], [-7.8, -6.2], [1.2, 2.8]], true, '1F', 'N', h)); // corridor north
-  W.push(...gappedLine(0, 2, 'x', -20.15, 20.15, [[-4.15, 4.15], [9.2, 10.8]], true, '1F', 'S', h)); // corridor south
+  W.push(...gappedLine(0, -2, 'x', -20.15, 20.15, doorGaps(['d_classroom', 'd_office', 'd_infirmary']), true, '1F', 'N', h)); // corridor north
+  W.push(...gappedLine(0, 2, 'x', -20.15, 20.15, [[-4.15, 4.15], ...doorGaps(['d_bathroom'])], true, '1F', 'S', h)); // corridor south
   W.push(wallSeg([-20.15, -2], [-20.15, 2], '1F', 'W', h), wallSeg([20.15, -2], [20.15, 2], '1F', 'E', h));
-  W.push(...roomWalls(0, [-19.85, -9.85, -12.15, -2.15], '1F', h, null));
-  W.push(...roomWalls(0, [-10.85, -9.85, -3.15, -2.15], '1F', h, null));
-  W.push(...roomWalls(0, [-1.85, -9.85, 5.85, -2.15], '1F', h, null));
-  W.push(...roomWalls(0, [7.15, 2.15, 12.85, 7.85], '1F', h, null));
+  W.push(...roomWalls(0, [-19.85, -9.85, -12.15, -2.15], '1F', h, { S: doorGaps(['d_classroom']) }));
+  W.push(...roomWalls(0, [-10.85, -9.85, -3.15, -2.15], '1F', h, { S: doorGaps(['d_office']) }));
+  W.push(...roomWalls(0, [-1.85, -9.85, 5.85, -2.15], '1F', h, { S: doorGaps(['d_infirmary']) }));
+  W.push(...roomWalls(0, [7.15, 2.15, 12.85, 7.85], '1F', h, { N: doorGaps(['d_bathroom']) }));
   // lobby hall walls (west, east, south)
   W.push(wallSeg([-4.15, 2], [-4.15, 8.15], '1F', 'W', h), wallSeg([4.15, 2], [4.15, 8.15], '1F', 'E', h), wallSeg([-4.15, 8.15], [4.15, 8.15], '1F', 'S', h));
-  // ===== 2F (ox 80)
-  W.push(...gappedLine(80, -2, 'x', -20.15, 20.15, [[-8.8, -7.2], [7.2, 8.8]], true, '2F', 'N', h));
+  // ===== 2F (ox 80) — gappedLine/roomWalls add ox, so gaps are local to the floor band
+  W.push(...gappedLine(80, -2, 'x', -20.15, 20.15, doorGaps(['d_science', 'd_library'], 80), true, '2F', 'N', h));
   W.push(wallSeg([59.85, 2], [100.15, 2], '2F', 'S', h));
   W.push(wallSeg([59.85, -2], [59.85, 2], '2F', 'W', h), wallSeg([100.15, -2], [100.15, 2], '2F', 'E', h));
-  W.push(...roomWalls(80, [-13.85, -9.85, -3.15, -2.15], '2F', h, null));
-  W.push(...roomWalls(80, [2.15, -9.85, 12.85, -2.15], '2F', h, null));
+  W.push(...roomWalls(80, [-13.85, -9.85, -3.15, -2.15], '2F', h, { S: doorGaps(['d_science'], 80) }));
+  W.push(...roomWalls(80, [2.15, -9.85, 12.85, -2.15], '2F', h, { S: doorGaps(['d_library'], 80) }));
   // ===== 3F (ox 160)
-  W.push(...gappedLine(160, -2, 'x', -20.15, 20.15, [[-6.8, -5.2], [6.2, 7.8]], true, '3F', 'N', h));
+  W.push(...gappedLine(160, -2, 'x', -20.15, 20.15, doorGaps(['d_music', 'd_broadcast'], 160), true, '3F', 'N', h));
   W.push(wallSeg([139.85, 2], [180.15, 2], '3F', 'S', h));
   W.push(wallSeg([139.85, -2], [139.85, 2], '3F', 'W', h), wallSeg([180.15, -2], [180.15, 2], '3F', 'E', h));
-  W.push(...roomWalls(160, [-11.85, -9.85, -0.15, -2.15], '3F', h, null));
-  W.push(...roomWalls(160, [2.15, -9.85, 11.85, -2.15], '3F', h, null));
+  W.push(...roomWalls(160, [-11.85, -9.85, -0.15, -2.15], '3F', h, { S: doorGaps(['d_music'], 160) }));
+  W.push(...roomWalls(160, [2.15, -9.85, 11.85, -2.15], '3F', h, { S: doorGaps(['d_broadcast'], 160) }));
   // ===== B1 (ox 240)
   W.push(wallSeg([228.15, -6.85], [228.15, 6.85], 'B1', 'W', hb), wallSeg([251.85, -6.85], [251.85, 6.85], 'B1', 'E', hb));
   W.push(wallSeg([228.15, -6.85], [251.85, -6.85], 'B1', 'N', hb), wallSeg([228.15, 6.85], [251.85, 6.85], 'B1', 'S', hb));
-  // inner locked room walls (west wall split around doorway z -3.8..-2.6)
+  // inner locked room walls (west wall split around the d_locked doorway)
+  const lockedGap = doorGap('d_locked')[0] || [-3.85, -2.55];
   W.push(wallSeg([244.6, -5.6], [250.9, -5.6], 'B1', 'N', hb), wallSeg([244.6, -1.4], [250.9, -1.4], 'B1', 'S', hb));
   W.push(wallSeg([250.9, -5.6], [250.9, -1.4], 'B1', 'E', hb));
-  W.push(wallSeg([244.6, -5.6], [244.6, -3.85], 'B1', 'W', hb), wallSeg([244.6, -2.55], [244.6, -1.4], 'B1', 'W', hb));
+  W.push(wallSeg([244.6, -5.6], [244.6, lockedGap[0] - 0.05], 'B1', 'W', hb), wallSeg([244.6, lockedGap[1] + 0.05], [244.6, -1.4], 'B1', 'W', hb));
   return W;
 })();
 
@@ -884,8 +897,90 @@ const MAX_SYNC_JUMP = 25; // meters between periodic syncs
 export const GAME_META = {
   title: '없는 아이',
   subtitle: 'THE MISSING CHILD',
-  version: '2.0.0',
+  version: '2.1.0',
   service: 'night-school-horror',
   endingTitle: '형, 나 여기 있어.',
   endingId: 'ending_missing_child'
 };
+
+// ---------------------------------------------------------------- v2.1.0: 3D direct-touch + jump-scare rules (shared)
+// Every interaction candidate key is `<kind>:<id>`; 3D meshes in school.js carry the same key in userData.interactKey(s).
+export const INTERACT_PRIORITY = ['puzzle', 'item', 'door', 'stairs', 'special', 'hide'];
+export function interactKey(kind, id) { return `${kind}:${id}`; }
+export const ALL_INTERACT_KEYS = [
+  ...ITEMS.map((i) => `item:${i.id}`),
+  ...DOORS.map((d) => `door:${d.id}`),
+  ...STAIRS.map((s) => `stairs:${s.id}`),
+  ...PUZZLE_SPOTS.map((p) => `puzzle:${p.id}`),
+  ...SPECIAL_SPOTS.map((s) => `special:${s.id}`),
+  ...HIDE_SPOTS.map((h) => `hide:${h.id}`)
+];
+// Non-lethal jump scares: a quick ghost close-up (0.7–1.2s), never kills or respawns, never drops mental below the floor.
+export const SCARE_GHOSTS = ['teacher', 'underbed', 'mirror', 'tube', 'librarian', 'pianist', 'announcer', 'child', 'longhair', 'student', 'necksnap'];
+export const SCARE_RULES = {
+  cooldownMs: 2400,          // minimum gap between two non-lethal jump scares
+  maxMentalDamage: 9,        // biggest single hit
+  mentalFloor: 15,           // mental never drops below this from a scare
+  minDurationMs: 650,
+  maxDurationMs: 1250,
+  lethal: false,             // jump scares never kill or force a respawn
+  flickerIntervalMs: [15000, 24000],
+  peekIntervalMs: [7000, 13000]
+};
+// Scripted jump scares fired by the client director (game.js). `trigger`: door / item / zone / turn / finale.
+export const JUMPSCARES = [
+  { id: 'js_door_classroom', trigger: 'door', target: 'd_classroom', ghost: 'teacher', delayMs: 380, durMs: 1000, mental: 7, text: '…돌아갔다…' },
+  { id: 'js_door_office', trigger: 'door', target: 'd_office', ghost: 'student', delayMs: 380, durMs: 950, mental: 7, text: '“선생님… 없어요?”' },
+  { id: 'js_door_infirmary', trigger: 'door', target: 'd_infirmary', ghost: 'underbed', delayMs: 420, durMs: 1000, mental: 8, text: '“같이 놀자…”' },
+  { id: 'js_door_bathroom', trigger: 'door', target: 'd_bathroom', ghost: 'mirror', delayMs: 420, durMs: 1050, mental: 8, text: '“나 여기 있어.”' },
+  { id: 'js_door_science', trigger: 'door', target: 'd_science', ghost: 'tube', delayMs: 400, durMs: 1000, mental: 8, text: '“바라보지 마…”' },
+  { id: 'js_door_library', trigger: 'door', target: 'd_library', ghost: 'librarian', delayMs: 420, durMs: 1000, mental: 8, text: '“정숙하세요.”' },
+  { id: 'js_door_music', trigger: 'door', target: 'd_music', ghost: 'pianist', delayMs: 420, durMs: 1000, mental: 8, text: '“형… 들려.”' },
+  { id: 'js_door_broadcast', trigger: 'door', target: 'd_broadcast', ghost: 'announcer', delayMs: 420, durMs: 1050, mental: 8, text: '“찾으러 오지 마세요…”' },
+  { id: 'js_door_locked', trigger: 'door', target: 'd_locked', ghost: 'child', delayMs: 520, durMs: 1150, mental: 9, text: '“형…”' },
+  { id: 'js_zone_corridor2', trigger: 'zone', target: 'corridor2', ghost: 'longhair', delayMs: 900, durMs: 1000, mental: 8, text: '…누가 서 있다…' },
+  { id: 'js_zone_stair3', trigger: 'zone', target: 'stair3', ghost: 'necksnap', delayMs: 1100, durMs: 1050, mental: 9, text: '“3층이야…”' },
+  { id: 'js_zone_basement', trigger: 'zone', target: 'basement', ghost: 'longhair', delayMs: 750, durMs: 1050, mental: 9, text: '…벽 뒤에서…' },
+  { id: 'js_zone_lobby', trigger: 'zone', target: 'lobby', ghost: 'longhair', delayMs: 2800, durMs: 950, mental: 6, text: '…복도 끝에 서 있다…' },
+  { id: 'js_zone_classroom', trigger: 'zone', target: 'classroom', ghost: 'teacher', delayMs: 1200, durMs: 950, mental: 7, text: '…선생님이 고개를 꺾었다…' },
+  { id: 'js_zone_office', trigger: 'zone', target: 'office', ghost: 'student', delayMs: 1100, durMs: 950, mental: 7, text: '“선생님 계세요…?”' },
+  { id: 'js_zone_infirmary', trigger: 'zone', target: 'infirmary', ghost: 'underbed', delayMs: 1100, durMs: 1000, mental: 8, text: '“같이 놀고 싶어…”' },
+  { id: 'js_zone_bathroom', trigger: 'zone', target: 'bathroom', ghost: 'mirror', delayMs: 1200, durMs: 1000, mental: 8, text: '“거울 보고 있어?”' },
+  { id: 'js_zone_science', trigger: 'zone', target: 'science', ghost: 'tube', delayMs: 1100, durMs: 1000, mental: 8, text: '“바라보지 마…”' },
+  { id: 'js_zone_library', trigger: 'zone', target: 'library', ghost: 'librarian', delayMs: 1200, durMs: 1000, mental: 8, text: '“정숙하세요.”' },
+  { id: 'js_zone_music', trigger: 'zone', target: 'music', ghost: 'pianist', delayMs: 1100, durMs: 1000, mental: 8, text: '“형… 들려.”' },
+  { id: 'js_zone_broadcast', trigger: 'zone', target: 'broadcast', ghost: 'announcer', delayMs: 1100, durMs: 1000, mental: 8, text: '“찾으러 오지 마세요…”' },
+  { id: 'js_special_curtain', trigger: 'special', target: 'curtain', ghost: 'underbed', delayMs: 620, durMs: 1000, mental: 8, text: '“나도 같이 놀고 싶어.”' },
+  { id: 'js_special_infirmary_log', trigger: 'special', target: 'infirmary_log', ghost: 'underbed', delayMs: 640, durMs: 1000, mental: 7, text: '“3… 2… 1… 나도 셋이야.”' },
+  { id: 'js_special_class_notice', trigger: 'special', target: 'class_notice', ghost: 'teacher', delayMs: 620, durMs: 950, mental: 7, text: '“2. 선생님을 바라보지 마십시오.”' },
+  { id: 'js_special_mirror', trigger: 'special', target: 'mirror', ghost: 'mirror', delayMs: 1150, durMs: 950, mental: 7, text: '“같이 놀자…”' },
+  { id: 'js_special_blackboard', trigger: 'special', target: 'blackboard', ghost: 'teacher', delayMs: 560, durMs: 950, mental: 7, text: '…칠판 앞에 서 있다…' },
+  { id: 'js_special_science_poster', trigger: 'special', target: 'science_poster', ghost: 'tube', delayMs: 620, durMs: 950, mental: 7, text: '“해가 지면… 내가 보여.”' },
+  { id: 'js_special_library_plaque', trigger: 'special', target: 'library_plaque', ghost: 'librarian', delayMs: 620, durMs: 950, mental: 7, text: '“여기 있었네요.”' },
+  { id: 'js_special_music_sheet', trigger: 'special', target: 'music_sheet', ghost: 'pianist', delayMs: 620, durMs: 950, mental: 7, text: '♪ …들렸어?' },
+  { id: 'js_special_broadcast_console', trigger: 'special', target: 'broadcast_console', ghost: 'announcer', delayMs: 620, durMs: 950, mental: 7, text: '“이서준… 아직 여기 있어요.”' },
+  { id: 'js_special_basement_photos', trigger: 'special', target: 'basement_photos', ghost: 'child', delayMs: 660, durMs: 1000, mental: 8, text: '“형은 나를 기억할까?”' },
+  { id: 'js_item_child_drawing', trigger: 'item', target: 'child_drawing', ghost: 'underbed', delayMs: 520, durMs: 1000, mental: 8, text: '“나도 같이 놀고 싶어.”' },
+  { id: 'js_item_recorder', trigger: 'item', target: 'recorder', ghost: 'child', delayMs: 620, durMs: 950, mental: 7, text: '“……형, 나 여기 있어.”' },
+  { id: 'js_item_old_letter', trigger: 'item', target: 'old_letter', ghost: 'mirror', delayMs: 560, durMs: 1000, mental: 8, text: '“형을 가장 좋아했어.”' },
+  { id: 'js_item_tape', trigger: 'item', target: 'tape', ghost: 'pianist', delayMs: 600, durMs: 1050, mental: 8, text: '“나 혼자 있는 건 싫어.”' },
+  { id: 'js_item_student_list', trigger: 'item', target: 'student_list', ghost: 'announcer', delayMs: 640, durMs: 1050, mental: 8, text: '“이서준… 5세…”' },
+  { id: 'js_item_key_basement', trigger: 'item', target: 'key_basement', ghost: 'student', delayMs: 560, durMs: 950, mental: 7, text: '…뒤에 서 있다…' },
+  { id: 'js_turn_stair3', trigger: 'turn', target: 'stair3', ghost: 'necksnap', delayMs: 0, durMs: 950, mental: 8, text: '“뒤에 있어.”' },
+  { id: 'js_flicker_corridor', trigger: 'flicker', target: 'lobby', ghost: 'longhair', delayMs: 0, durMs: 950, mental: 6, text: '…불이 켜지자 눈앞에…' }
+];
+export const JUMPSCARE_BY_TRIGGER = JUMPSCARES.reduce((m, j) => {
+  const k = `${j.trigger}:${j.target}`; (m[k] = m[k] || []).push(j); return m;
+}, {});
+// Priority pick among several interaction keys hit by one ray (e.g. low bookshelf = puzzle first, plaque later).
+export function pickInteractKey(keys, active) {
+  let best = null, bestRank = 99;
+  for (const k of keys) {
+    if (!active || !active.has(k)) continue;
+    const rank = INTERACT_PRIORITY.indexOf(String(k).split(':')[0]);
+    const r = rank < 0 ? 98 : rank;
+    if (r < bestRank) { best = k; bestRank = r; }
+  }
+  return best;
+}
+export function scareFor(trigger, target) { const arr = JUMPSCARE_BY_TRIGGER[`${trigger}:${target}`]; return arr && arr.length ? arr[0] : null; }

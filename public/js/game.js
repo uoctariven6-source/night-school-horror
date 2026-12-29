@@ -1,10 +1,11 @@
-// 《없는 아이》 v2.0.0 — main game orchestrator
-// title → PART 1 opening cutscene → PART 2 direct-touch exploration → finale → PART 3 ending cutscene → ending card.
+// 《없는 아이》 v2.1.0 — main game orchestrator
+// title → PART 1 opening cutscene → PART 2 direct-touch 3D exploration → finale → PART 3 ending cutscene → ending card.
+// v2.1.0: THREE.Raycaster direct 3D-object interaction (tap/click/aim) + non-lethal jump-scare director.
 import * as THREE from '../vendor/three.module.min.js';
 import {
   ZONES, ZONE_NAME, ZONE_CHAPTER, CHAPTER_NAME, DOORS, ITEMS, ITEM_MAP, STAIRS, PUZZLE_DATA, PUZZLE_SPOTS, SPECIAL_SPOTS, HIDE_SPOTS,
   PATROLS, START, GAME_META, SPEEDS, PLAYER_RADIUS, INTERACT_RADIUS, CLUE_IDS, KEY_IDS, PUZZLE_IDS, CODE_CLUE_IDS,
-  WALLS, FLOOR_OFFSET,
+  WALLS, FLOOR_OFFSET, JUMPSCARES, SCARE_RULES, SCARE_GHOSTS, scareFor, pickInteractKey, ALL_INTERACT_KEYS,
   createInitialState, normalizeState, applyAction, canPickup, canOpenDoor, canTakeStairs, isWalkable, moveWithCollision, zoneAt, floorAt
 } from './worldData.js';
 import { buildSchool } from './school.js';
@@ -52,10 +53,18 @@ const state = {
   keypad: null,
   archiveOpen: false,
   dialogueT: 0,
-  lastCueIdx: -1
+  lastCueIdx: -1,
+  cheapScare: null,
+  peek: null,
+  pendingScares: [],
+  director: { nextFlickerAt: 0, nextPeekAt: 0, cooldownUntil: 0, jumpScares: 0, peeks: 0, lastScareAt: 0, turnScareDone: false, flashScareDone: new Set(), doorScaresDone: new Set(), specialScaresDone: new Set(), lastYaw: 0, turnedAccum: 0, nextTurnPeekAt: 0 }
 };
 
 let renderer, scene, camera, school, audio, opening, ending, silhouette;
+let scareRig = null;
+const peekPool = {};
+const rayc = new THREE.Raycaster();
+const ndcV = new THREE.Vector2();
 let titleCamT = 0, lastTime = 0, rafId = 0;
 
 // ============================================================ input
@@ -118,6 +127,281 @@ function initMainScene() {
   silhouette.traverse((o) => { if (o.material) { o.material = new THREE.MeshBasicMaterial({ color: 0x05070a, transparent: true, opacity: 0.92 }); } });
   silhouette.visible = false; scene.add(silhouette);
   scene.add(school.dust);
+  scareRig = createScareRig();
+}
+
+// ============================================================ v2.1.0: jump-scare rig (non-lethal face close-up), ambient peek ghosts, 3D raycast
+function createScareRig() {
+  const s = new THREE.Scene();
+  s.background = new THREE.Color(0x06080c);
+  const cam = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.02, 20);
+  s.add(new THREE.AmbientLight(0x2a3a4a, 0.7));
+  const key = new THREE.PointLight(0xffe4d2, 24, 6, 1.5); key.position.set(0.5, 1.5, 1.1); s.add(key);
+  const rim = new THREE.PointLight(0x4fa8ff, 26, 6, 1.5); rim.position.set(-0.7, 1.45, -0.6); s.add(rim);
+  const red = new THREE.PointLight(0xff2a22, 0, 5, 1.8); red.position.set(0, 1.2, 0.9); s.add(red);
+  return { scene: s, camera: cam, key, rim, red, ghostCache: {}, ghost: null };
+}
+function getScareGhost(type) {
+  if (!scareRig.ghostCache[type]) {
+    const g = createGhost(type);
+    g.root.visible = false; g.root.position.set(0, 0, 0);
+    scareRig.scene.add(g.root);
+    scareRig.ghostCache[type] = g;
+  }
+  return scareRig.ghostCache[type];
+}
+const ZONE_PEEK_GHOSTS = {
+  lobby: ['longhair', 'student', 'necksnap'], classroom: ['teacher', 'student', 'necksnap'], office: ['student', 'longhair'],
+  infirmary: ['underbed', 'child', 'mirror'], bathroom: ['mirror', 'longhair'], corridor2: ['longhair', 'student', 'necksnap'],
+  science: ['tube', 'necksnap', 'longhair'], library: ['librarian', 'longhair', 'student'], stair3: ['necksnap', 'longhair', 'student'],
+  music: ['pianist', 'child', 'longhair'], broadcast: ['announcer', 'student', 'necksnap'], basement: ['child', 'longhair', 'necksnap']
+};
+function getPeekGhost(type) {
+  if (!peekPool[type]) {
+    const g = createGhost(type);
+    g.root.visible = false; scene.add(g.root);
+    peekPool[type] = g;
+  }
+  return peekPool[type];
+}
+function smooth01(t) { t = Math.max(0, Math.min(1, t)); return t * t * (3 - 2 * t); }
+function visibleChain(o) { while (o) { if (o.visible === false) return false; o = o.parent; } return true; }
+function runScareGhostFlags(g, type) {
+  const isLong = ['longhair', 'necksnap', 'sibling', 'child', 'mirror', 'underbed'].includes(type);
+  g.root.position.y = 0;
+  void isLong;
+}
+// All interaction keys under a screen point, nearest hits first (walks up parents to collect userData.interactKeys).
+function interactKeysAtScreen(clientX, clientY) {
+  if (!camera || !school) return [];
+  const w = window.innerWidth, h = window.innerHeight;
+  ndcV.set((clientX / w) * 2 - 1, -((clientY / h) * 2 - 1));
+  camera.updateMatrixWorld();
+  rayc.setFromCamera(ndcV, camera);
+  rayc.far = 14;
+  const hits = rayc.intersectObjects(school.root.children, true);
+  const out = []; const seen = new Set();
+  for (const hit of hits) {
+    if (!visibleChain(hit.object)) continue;
+    let o = hit.object; const keys = [];
+    while (o) {
+      const u = o.userData;
+      if (u) { if (u.interactKey) keys.push(u.interactKey); if (u.interactKeys) keys.push(...u.interactKeys); }
+      o = o.parent;
+    }
+    for (const k of keys) if (!seen.has(k)) { seen.add(k); out.push({ key: k, dist: hit.distance }); }
+  }
+  return out;
+}
+function raycastInteractAt(clientX, clientY) {
+  if (state.mode !== 'play' || !state.markers.size) return null;
+  const keys = interactKeysAtScreen(clientX, clientY).map((e) => e.key);
+  if (!keys.length) return null;
+  const active = new Set(state.markers.keys());
+  const key = pickInteractKey(keys, active);
+  if (!key) return null;
+  const m = state.markers.get(key);
+  return m ? m.cand : null;
+}
+function raycastCenterInteract() { return raycastInteractAt(window.innerWidth / 2, window.innerHeight / 2); }
+
+// ---- non-lethal jump scare: ghost face lunges into the lens for ~0.7–1.2s. Never kills/respawns; mental stays ≥ SCARE_RULES.mentalFloor.
+function triggerJumpScare(ghostType, opts = {}) {
+  if (state.mode !== 'play' || !scareRig || state.cheapScare) return false;
+  const now = performance.now();
+  if (now < state.director.cooldownUntil) return false;
+  const type = SCARE_GHOSTS.includes(ghostType) ? ghostType : 'longhair';
+  const durMs = Math.max(SCARE_RULES.minDurationMs, Math.min(SCARE_RULES.maxDurationMs, opts.durMs || 1000));
+  const mental = Math.min(SCARE_RULES.maxMentalDamage, Math.max(0, opts.mental == null ? 7 : opts.mental));
+  state.game.mental = Math.max(SCARE_RULES.mentalFloor, state.game.mental - mental);
+  state.fear = Math.max(state.fear, 0.98);
+  state.cheapScare = { type, ghost: getScareGhost(type), t: 0, dur: durMs / 1000, text: opts.text || '', shake: opts.shake == null ? 0.06 : opts.shake };
+  state.director.cooldownUntil = now + SCARE_RULES.cooldownMs + durMs;
+  state.director.jumpScares += 1; state.director.lastScareAt = now;
+  state.director.lastGhost = type;
+  try { audio.scream(); } catch (_) {}
+  const sc = $('scare'); if (sc) { sc.classList.remove('hidden'); sc.classList.add('cheap'); }
+  const sf = $('scare-flash'); if (sf) { sf.classList.remove('go'); void sf.offsetWidth; sf.classList.add('go'); }
+  $('scare-text').textContent = opts.text || '';
+  clearMarkers();
+  state._forceRender = true;
+  return true;
+}
+function scheduleJumpScare(js, delayMs = 0) {
+  if (!js) return;
+  state.pendingScares.push({ at: performance.now() + delayMs, js });
+}
+function processPendingScares(now) {
+  if (!state.pendingScares.length) return;
+  for (let i = 0; i < state.pendingScares.length; i++) {
+    const p = state.pendingScares[i];
+    if (now >= p.at) {
+      // retry shortly if cooldown/another scare blocks it
+      if (!triggerJumpScare(p.js.ghost, { durMs: p.js.durMs, text: p.js.text, mental: p.js.mental })) p.at = now + 240;
+      else state.pendingScares.splice(i, 1);
+      return;
+    }
+  }
+}
+function updateCheapScare(dt) {
+  const sc = state.cheapScare; if (!sc) return;
+  sc.t += Math.min(0.25, dt);
+  const p = Math.min(1, sc.t / sc.dur);
+  const rig = scareRig, g = sc.ghost;
+  for (const k in rig.ghostCache) rig.ghostCache[k].root.visible = (rig.ghostCache[k] === g);
+  g.root.visible = true; g.root.position.set(0, 0, 0);
+  g.root.rotation.set(0, 0, 0);
+  const headY = g.headY;
+  const rush = Math.pow(p, 1.5);
+  const dist = 1.35 - 1.02 * rush; // 1.35m → 0.33m (face fills the frame)
+  const snap = Math.sin(sc.t * 34) * 0.16 * (1 - p * 0.4) + Math.sin(sc.t * 19) * 0.08;
+  g.headPivot.rotation.z = snap + p * 0.28;
+  g.headPivot.rotation.x = -0.05 - p * 0.16;
+  g.headPivot.rotation.y = Math.sin(sc.t * 27) * 0.18 * (1 - p);
+  g.setJaw(0.55 + p * 0.4 + Math.sin(sc.t * 31) * 0.12);
+  g.root.rotation.y = Math.sin(sc.t * 41) * 0.08 + (sc.type === 'mirror' || sc.type === 'longhair' ? Math.sin(sc.t * 23) * 0.05 : 0);
+  g.update(dt, sc.t * 3, { phase: sc.t * 4 });
+  const cam = rig.camera;
+  cam.fov = 46 - rush * 9; cam.updateProjectionMatrix();
+  const sh = sc.shake * (0.4 + rush);
+  cam.position.set((Math.random() - 0.5) * sh, headY + (Math.random() - 0.5) * sh, dist);
+  cam.up.set(Math.sin(sc.t * 55) * 0.12 * (1 - p * 0.5), 1, 0);
+  cam.lookAt((Math.random() - 0.5) * sh * 0.6, headY - 0.015 + (Math.random() - 0.5) * sh * 0.6, 0);
+  rig.key.intensity = 26 + Math.sin(sc.t * 60) * 14 + p * 12;
+  rig.rim.intensity = 24 + Math.sin(sc.t * 47 + 1) * 12;
+  rig.red.intensity = 10 + p * 180 + Math.sin(sc.t * 52) * 20;
+  rig.scene.background.setRGB(0.02 + p * 0.08, 0.03, 0.05);
+  renderer.render(rig.scene, cam);
+  $('mental-fill').style.width = `${Math.max(0, Math.min(100, state.game.mental))}%`;
+  $('mental-fill').classList.toggle('low', state.game.mental < 35);
+  $('danger-vignette').style.opacity = String(0.75 + p * 0.25);
+  if (p >= 1) {
+    state.cheapScare = null;
+    for (const k in rig.ghostCache) rig.ghostCache[k].root.visible = false;
+    cam.up.set(0, 1, 0); cam.fov = 72; cam.updateProjectionMatrix();
+    const s = $('scare'); if (s) { s.classList.add('hidden'); s.classList.remove('cheap'); }
+    $('scare-text').textContent = '';
+    state.fear = Math.max(state.fear, 0.55);
+    lastTime = performance.now();
+  }
+}
+
+// ---- ambient director: flashlight flickers that end in a face, and frequent distant/behind/window ghost peeks in every zone (all non-lethal)
+const WINDOW_PEEK_SPOTS = { classroom: [-19.0, -4.6], infirmary: [2.8, -8.9], science: [69.0, -8.85], library: [84.0, -8.3], music: [151.6, -8.7], broadcast: [166.2, -6.95] };
+const BEHIND_PEEK_GHOSTS = ['longhair', 'necksnap', 'student', 'mirror', 'underbed', 'child'];
+function startPeek(now, opts = {}) {
+  const p = state.player; const z = zoneAt(p.x, p.z) || state.game.zone;
+  const pool = ZONE_PEEK_GHOSTS[z] || ['longhair'];
+  let type = pool[Math.floor(Math.random() * pool.length)];
+  let x = 0, zz = 0, placed = false;
+  if (opts.behind) {
+    if (!pool.includes(type)) type = BEHIND_PEEK_GHOSTS[Math.floor(Math.random() * BEHIND_PEEK_GHOSTS.length)];
+    const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
+    for (const dist of [2.9, 2.3, 3.5, 1.9]) { const tx = p.x + fx * dist, tz = p.z + fz * dist; if (isWalkable(tx, tz, state.game, 0.26) && zoneAt(tx, tz) === z) { x = tx; zz = tz; placed = true; break; } }
+  }
+  if (!placed && !opts.behind && WINDOW_PEEK_SPOTS[z] && Math.random() < 0.3) {
+    const [wx, wz] = WINDOW_PEEK_SPOTS[z];
+    if (isWalkable(wx, wz, state.game, 0.26) && zoneAt(wx, wz) === z) { x = wx; zz = wz; placed = true; }
+  }
+  if (!placed) {
+    const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
+    const tries = [];
+    for (const off of [0, 0.45, -0.45, 0.8, -0.8, 1.57, -1.57, 2.4, -2.4, Math.PI]) for (const dist of [6.2, 5.2, 4.4, 3.4, 7.4]) tries.push([dist, off]);
+    for (const [dist, off] of tries) {
+      const ca = Math.cos(off), sa = Math.sin(off);
+      const dx = -Math.sin(p.yaw + off), dz = -Math.cos(p.yaw + off);
+      void ca; void sa; void fx; void fz;
+      const tx = p.x + dx * dist, tz = p.z + dz * dist;
+      if (Math.hypot(tx - p.x, tz - p.z) < 2.0) continue;
+      if (!isWalkable(tx, tz, state.game, 0.26)) continue;
+      if (zoneAt(tx, tz) !== z) continue;
+      x = tx; zz = tz; placed = true; break;
+    }
+  }
+  if (!placed) { state.director.nextPeekAt = now + 1800; return false; }
+  const g = getPeekGhost(type);
+  state.peek = { type, g, t: 0, dur: opts.behind ? 1.5 : 1.7 + Math.random() * 0.9, x, z: zz, sx: x, sz: zz, dashT: 0, awayT: 0, alert: false, behind: !!opts.behind };
+  g.root.position.set(x, 0, zz);
+  g.root.rotation.y = Math.atan2(p.x - x, p.z - zz);
+  g.root.visible = true; g.setJaw(opts.behind ? 0.6 : 0.35);
+  state.director.peeks += 1;
+  if (!opts.behind) state.director.nextPeekAt = now + SCARE_RULES.peekIntervalMs[0] + Math.random() * (SCARE_RULES.peekIntervalMs[1] - SCARE_RULES.peekIntervalMs[0]);
+  audio.whisper(1.3, 0.12);
+  if (opts.behind) audio.stinger();
+  return true;
+}
+function endPeek(withStrike) {
+  const pk = state.peek; if (!pk) return;
+  pk.g.root.visible = false;
+  state.peek = null;
+  if (withStrike) {
+    state.game.mental = Math.max(SCARE_RULES.mentalFloor, state.game.mental - 3);
+    state.fear = Math.max(state.fear, 0.72);
+    audio.childGiggle(0.08); audio.stinger();
+  }
+}
+function updatePeek(dt, t) {
+  const pk = state.peek; if (!pk) return;
+  pk.t += dt;
+  const p = state.player;
+  const dx = p.x - pk.x, dz = p.z - pk.z, dd = Math.hypot(dx, dz) || 1;
+  const g = pk.g;
+  g.root.rotation.y = Math.atan2(dx, dz);
+  g.setJaw(0.35 + Math.sin(pk.t * 9) * 0.2 + (pk.alert ? 0.3 : 0));
+  // grotesque head snaps & tilts, then a sudden dash right at the player
+  const snapPhase = pk.t % 0.9;
+  g.headPivot.rotation.z = (snapPhase > 0.62 ? Math.sign(Math.sin(pk.t * 13)) * 0.85 : 0.12) + Math.sin(pk.t * 3) * 0.05;
+  g.headPivot.rotation.x = snapPhase > 0.7 ? 0.28 : 0.02;
+  g.update(dt, t, { phase: t });
+  const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
+  const tx = pk.x - p.x, tz = pk.z - p.z, td = Math.hypot(tx, tz) || 1;
+  const facing = (tx / td) * fx + (tz / td) * fz;
+  if (facing < 0.2) pk.awayT += dt; else pk.awayT = 0;
+  const remain = pk.dur - pk.t;
+  if (remain < 0.42) {
+    // sudden rush: closes 2.2m
+    pk.dashT += dt;
+    const k = Math.min(1, pk.dashT / 0.34);
+    const nx = pk.x + (dx / dd) * 2.2 * k * dt * 3.1, nz = pk.z + (dz / dd) * 2.2 * k * dt * 3.1;
+    if (isWalkable(nx, nz, state.game, 0.26)) { pk.x = nx; pk.z = nz; }
+    g.root.position.set(pk.x, 0, pk.z);
+    if (!pk.alert) { pk.alert = true; audio.stinger(); audio.whisper(0.8, 0.18); state.fear = Math.max(state.fear, 0.8); }
+  }
+  if (pk.t >= pk.dur || pk.awayT > 0.5) endPeek(!pk.alert && pk.t > 0.6);
+}
+function updateDirector(dt, t, now) {
+  processPendingScares(now);
+  if (state.cheapScare || state.mode !== 'play') return;
+  updatePeek(dt, t);
+  const chasing = Object.values(state.ghosts).some((g) => g.mode === 'chase');
+  // sudden turn-around peek: after turning ~180°+ quickly, a ghost is suddenly standing right where you turned to (non-lethal)
+  const yawNow = state.player.yaw;
+  let dyaw = yawNow - state.director.lastYaw; dyaw = Math.atan2(Math.sin(dyaw), Math.cos(dyaw));
+  state.director.lastYaw = yawNow;
+  if (!state.peek) state.director.turnedAccum += Math.abs(dyaw);
+  if (state.director.turnedAccum > 12) state.director.turnedAccum = 12;
+  if (!state.peek && !chasing && now >= state.director.nextTurnPeekAt && state.director.turnedAccum > 3.1) {
+    state.director.turnedAccum = 0; state.director.nextTurnPeekAt = now + 8000 + Math.random() * 5000;
+    if (startPeek(now, { behind: true })) toast('…뒤를 돌아보니, 눈앞에 서 있다.', 1800);
+  }
+  // ambient peeks
+  if (!state.peek && !chasing && now >= state.director.nextPeekAt) startPeek(now);
+  // flashlight flicker → face when the light comes back
+  const fl = state.local.flicker;
+  if (fl) {
+    fl.t -= dt;
+    if (fl.t <= 0) {
+      state.local.flicker = null;
+      const pool = ZONE_PEEK_GHOSTS[zoneAt(state.player.x, state.player.z) || 'lobby'] || ['longhair'];
+      const type = pool[Math.floor(Math.random() * pool.length)];
+      triggerJumpScare(type, { durMs: 950, text: '…불이 켜지자 눈앞에 —', mental: 6 });
+      state.director.nextFlickerAt = now + 11000 + Math.random() * 8000;
+    }
+  } else if (!state.peek && !chasing && now >= state.director.nextFlickerAt) {
+    state.local.flicker = { t: 1.35 };
+    audio.flickerBuzz ? audio.flickerBuzz() : audio.noiseBurst({ dur: 0.5, type: 'bandpass', freq: 1800, q: 2, vol: 0.08 });
+    state.director.nextFlickerAt = now + 999999; // rescheduled when it ends
+  }
 }
 
 // ============================================================ UI helpers
@@ -259,6 +543,15 @@ function closeArchive() { state.archiveOpen = false; show($('modal-archive'), fa
 // ============================================================ mode switching
 function setMode(mode) {
   state.mode = mode;
+  if (mode !== 'play') {
+    if (state.peek) endPeek(false);
+    if (state.cheapScare) {
+      state.cheapScare = null;
+      for (const k in (scareRig ? scareRig.ghostCache : {})) scareRig.ghostCache[k].root.visible = false;
+      const s = $('scare'); if (s) { s.classList.add('hidden'); s.classList.remove('cheap'); }
+      $('scare-text').textContent = '';
+    }
+  }
   show($('screen-title'), mode === 'title');
   show($('hud'), mode === 'play' || mode === 'jumpscare' || mode === 'finale');
   show($('cutscene'), mode === 'opening' || mode === 'ending');
@@ -364,6 +657,8 @@ function resetAllGhosts() {
 async function startNewGame(skipOpening = false) {
   try { fadeTo(0, 0); await createSession(); } catch (e) { toast('서버에 연결할 수 없다. 잠시 후 다시 시도해라.', 5000); return; }
   state.local = { curtainOpened: false, mirrorStage: 0, p1Selected: null, anomaly: false, stairStage: 0, stairYawStart: 0, seenSpecials: {}, readLog: false, annTimer: 8, hintT: 0, lastZone: null, pickupTimes: {}, teacherWarned: false, ambientT: 3 };
+  state.cheapScare = null; state.peek = null; state.pendingScares = [];
+  state.director = { nextFlickerAt: performance.now() + 9000, nextPeekAt: performance.now() + 4200, cooldownUntil: 0, jumpScares: 0, peeks: 0, lastScareAt: 0, turnScareDone: false, flashScareDone: new Set(), doorScaresDone: new Set(), specialScaresDone: new Set(), lastYaw: 0, turnedAccum: 0, nextTurnPeekAt: performance.now() + 7000 };
   state.visited = new Set(); state.fear = 0; state.lastCueIdx = -1;
   applyServerState(createInitialState());
   state.player.stamina = 100; state.player.hidden = null; state.player.pitch = 0;
@@ -456,6 +751,8 @@ async function resumeGame() {
     if (!data) { toast('이어할 세이브가 없다.'); return; }
     state.local = { curtainOpened: !!(data.state.flags && data.state.flags.curtainOpened), mirrorStage: 0, p1Selected: null, anomaly: !!data.state.clues?.includes('note_dark'), stairStage: 0, stairYawStart: 0, seenSpecials: {}, readLog: false, annTimer: 8, hintT: 0, lastZone: null, pickupTimes: {}, teacherWarned: false, ambientT: 3 };
     state.visited = new Set([data.state.zone]);
+    state.cheapScare = null; state.peek = null; state.pendingScares = [];
+    state.director = { nextFlickerAt: performance.now() + 8000, nextPeekAt: performance.now() + 4000, cooldownUntil: 0, jumpScares: 0, peeks: 0, lastScareAt: 0, turnScareDone: false, flashScareDone: new Set(), doorScaresDone: new Set(), specialScaresDone: new Set(), lastYaw: state.player.yaw, turnedAccum: 0, nextTurnPeekAt: performance.now() + 7000 };
     applyServerState(normalizeState(data.state));
     state.player.stamina = 100; state.player.pitch = 0; state.player.hidden = null;
     resetAllGhosts(); school.setBasementLights(!data.state.flags?.finaleSeen); school.setStairShadows(0); school.setCurtain(state.local.curtainOpened); school.setMirrorGaze(0);
@@ -486,6 +783,8 @@ function onEnterZone(zone, force = false) {
   state.local.lastZone = zone;
   if (!state.visited.has(zone)) {
     state.visited.add(zone);
+    const zjs = scareFor('zone', zone);
+    if (zjs) scheduleJumpScare(zjs, zjs.delayMs);
     if (ZONE_MONO[zone]) dialogue(ZONE_MONO[zone], ZONE_NAME[zone], 7000);
     if (zone === 'corridor2') triggerCorridorAnomaly();
     if (zone === 'stair3') { state.local.stairStage = 1; state.local.stairYawStart = state.player.yaw; school.setStairShadows(1); audio.multiFootsteps(4, 0.34, 0.22); setTimeout(() => { if (state.mode === 'play') audio.multiFootsteps(5, 0.3, 0.26); }, 2600); }
@@ -657,7 +956,7 @@ function collectCandidates() {
 }
 
 function refreshMarkers() {
-  if (state.mode !== 'play' || state.player.hidden) { clearMarkers(); return; }
+  if (state.mode !== 'play' || state.player.hidden || state.cheapScare) { clearMarkers(); return; }
   // make sure world-to-screen projection uses this frame's camera (same-frame markers)
   camera.updateMatrixWorld();
   camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
@@ -809,6 +1108,8 @@ async function pickupItem(id) {
   if (item.kind === 'key') audio.keyPickup(); else if (['student_record', 'child_drawing', 'note_dark', 'old_letter', 'student_list', 'back_picture'].includes(id)) audio.paperFlip(); else audio.pickup();
   toast(item.kind === 'clue' ? `[단서] ${item.name} — ${item.desc}` : `[열쇠] ${item.name} — ${item.desc}`, 5200);
   updateHud(); onPickupTrigger(id);
+  const ijs = scareFor('item', id);
+  if (ijs) scheduleJumpScare(ijs, ijs.delayMs);
   if (state.local.p1Selected != null && state.mode === 'play') state.local.p1Selected = null;
 }
 async function openDoor(id) {
@@ -822,6 +1123,8 @@ async function openDoor(id) {
   if (id === 'd_library') syncGhostsFromState();
   if (id === 'd_music') syncGhostsFromState();
   if (id === 'd_locked') { audio.groan(0.16, 1.8); toast('잠긴 방 문이 삐걱거리며 열렸다…', 3200); }
+  const djs = scareFor('door', id);
+  if (djs && !state.director.doorScaresDone.has(id)) { state.director.doorScaresDone.add(id); scheduleJumpScare(djs, djs.delayMs); }
   updateHud();
 }
 async function takeStairs(id) {
@@ -1019,6 +1322,8 @@ function handleSpecial(id) {
   const st = state.game;
   const wasSeen = state.local.seenSpecials[id];
   state.local.seenSpecials[id] = true;
+  const sjs = scareFor('special', id);
+  if (sjs && !state.director.specialScaresDone.has(id)) { state.director.specialScaresDone.add(id); scheduleJumpScare(sjs, sjs.delayMs); }
   if (id === 'curtain') { return handleCurtain(); }
   if (id === 'mirror') { return handleMirror(); }
   const text = SPECIAL_TEXT[id] ? SPECIAL_TEXT[id]() : '…';
@@ -1119,7 +1424,18 @@ function updateGhosts(dt, t) {
         const drain = d < 4.5 ? 1.6 : 0.55;
         st.mental = Math.max(12, st.mental - drain * dt);
         state.fear = Math.max(state.fear, 0.42);
+        // grotesque neck snaps + occasional sudden close gaze (v2.1.0, non-lethal)
+        g.noteT = (g.noteT || 2.5) - dt;
+        if (g.noteT <= 0) {
+          g.noteT = 2.6 + Math.random() * 2.4;
+          g.snapT = 0.42;
+          if (d < 10) { audio.whisper(0.8, 0.1); }
+          if (d < 6.5) audio.noiseBurst({ dur: 0.08, type: 'bandpass', freq: 900, q: 3, vol: 0.08 });
+        }
+        if (g.snapT > 0) { g.snapT -= dt; gh.headPivot.rotation.z = Math.sin(t * 40) * 0.22 + 0.32 * Math.sign(Math.sin(t * 11)); gh.headPivot.rotation.x = 0.12; }
+        else { gh.headPivot.rotation.z = 0.08; gh.headPivot.rotation.x = 0; }
         if (!state.local.teacherWarned && d < 7) { state.local.teacherWarned = true; audio.whisper(1.6, 0.18); toast('선생님의 고개가 천천히 나를 따라온다… 시선을 피해 책상을 풀자.', 4200); }
+        if (!g.warned2 && d < 4.2) { g.warned2 = true; audio.stinger(); state.game.mental = Math.max(SCARE_RULES.mentalFloor, state.game.mental - 2); toast('선생님의 목이 꺾인 채 나를 똑바로 보고 있다.', 2600); }
       }
       continue;
     }
@@ -1175,21 +1491,24 @@ function updateGhosts(dt, t) {
       const dx = g.x - p.x, dz = g.z - p.z, dd = Math.hypot(dx, dz) || 1;
       const fwdX = -Math.sin(p.yaw), fwdZ = -Math.cos(p.yaw);
       const facing = (dx / dd) * fwdX + (dz / dd) * fwdZ;
-      if (dd < 11 && facing > 0.82) g.lookTimer += dt; else g.lookTimer = Math.max(0, g.lookTimer - dt * 1.6);
-      if (g.lookTimer > 0.8) {
+      if (dd < 12 && facing > 0.8) g.lookTimer += dt; else g.lookTimer = Math.max(0, g.lookTimer - dt * 1.6);
+      if (g.lookTimer > 0.55) {
         g.lookTimer = 0;
         const others = TUBE_POSITIONS.map((_, i) => i).filter((i) => i !== g.tubeIdx);
         g.tubeIdx = others[Math.floor(Math.random() * others.length)];
         g.x = TUBE_POSITIONS[g.tubeIdx][0]; g.z = TUBE_POSITIONS[g.tubeIdx][1];
         audio.childGiggle(0.09); audio.whisper(1.2, 0.14);
-        st.mental = Math.max(10, st.mental - 4); state.fear = Math.max(state.fear, 0.45);
+        st.mental = Math.max(10, st.mental - 4); state.fear = Math.max(state.fear, 0.5);
+        g.noteT = (g.noteT || 0) + 1;
         dialogue(['…형, 나 여기 있어.', '저쪽 유리관에 있어…', '바라보지 마…', '왜 자꾸 다른 곳을 봐?'][Math.floor(Math.random() * 4)], '유리관 속 학생', 2200);
+        if (g.noteT % 3 === 0) triggerJumpScare('tube', { durMs: 950, text: '“바라보지 마…”', mental: 7 });
       }
-      if (d < 1.5) {
-        audio.stinger(); audio.childGiggle(0.12); st.mental = Math.max(8, st.mental - 8); state.fear = Math.max(state.fear, 0.6);
+      if (d < 2.0) {
+        audio.stinger(); audio.childGiggle(0.12); st.mental = Math.max(8, st.mental - 8); state.fear = Math.max(state.fear, 0.7);
         const others = TUBE_POSITIONS.map((_, i) => i).filter((i) => i !== g.tubeIdx);
         g.tubeIdx = others[Math.floor(Math.random() * others.length)]; g.x = TUBE_POSITIONS[g.tubeIdx][0]; g.z = TUBE_POSITIONS[g.tubeIdx][1];
         toast('유리관 속 형체가 사라졌다… 다른 관에서 무언가 움직인다.', 2800);
+        triggerJumpScare('tube', { durMs: 900, text: '“가까이 오지 마…”', mental: 7 });
       }
       continue;
     }
@@ -1260,10 +1579,10 @@ function updateGhosts(dt, t) {
       if (!st.doors.d_music) { gh.root.visible = false; continue; }
       if (g.mode === 'idle') {
         gh.root.visible = true; gh.root.position.set(GHOST_DEFS.pianist.spawn[0], 0, GHOST_DEFS.pianist.spawn[1]); gh.root.rotation.y = Math.PI; g.x = GHOST_DEFS.pianist.spawn[0]; g.z = GHOST_DEFS.pianist.spawn[1]; g.yaw = Math.PI;
-        gh.setJaw(0.16); gh.headPivot.rotation.z = 0.18 + Math.sin(t * 1.6) * 0.05;
+        gh.setJaw(0.16); gh.headPivot.rotation.z = 0.18 + Math.sin(t * 1.6) * 0.05 + (Math.sin(t * 0.9) > 0.96 ? 0.5 : 0);
         gh.update(dt, t, { lookAtYaw: 0, phase: t * 0.4 });
         g.noteT -= dt;
-        if (g.noteT <= 0) { g.noteT = 1.7 + Math.random() * 1.2; if (d < 16) audio.pianoNote([0, 3, 5, 7, 10, 12][Math.floor(Math.random() * 6)] - 12, d < 9 ? 0.14 : 0.06, 1.4); }
+        if (g.noteT <= 0) { g.noteT = 1.1 + Math.random() * 0.8; if (d < 16) audio.pianoNote([0, 3, 5, 7, 10, 12][Math.floor(Math.random() * 6)] - 12, d < 9 ? 0.14 : 0.06, 1.4); }
         if (zone === 'music' && !p.hidden) {
           const hear = p.sprinting ? 8.6 : (p.moving > 0.25 ? 3.8 : 0);
           if (hear && d < hear) { g.mode = 'chase'; g.lostTimer = 0; g.chaseTime = 0; audio.pianoNote(24, 0.26, 0.5); audio.stinger(); $('danger-vignette').classList.add('hot'); toast('발소리를 들었다! 피아노 치는 아이의 고개가 돌아간다!', 3000); }
@@ -1316,11 +1635,11 @@ function updateGhosts(dt, t) {
       if (zone === 'broadcast' || zone === 'stair3') {
         state.local.annTimer -= dt;
         if (state.local.annTimer <= 0) {
-          state.local.annTimer = 15 + Math.random() * 6;
-          const lines = ['아직 찾지 못한 학생이 있습니다…', '찾으러 오지 마세요…', '이서준 학생, 아직 교실에 있습니다…', '그 아이를 데려가면 안 됩니다…', '엄마 아빠는 널 기다리지 않아…'];
+          state.local.annTimer = 12 + Math.random() * 5;
+          const lines = ['아직 찾지 못한 학생이 있습니다…', '찾으러 오지 마세요…', '이서준 학생, 아직 교실에 있습니다…', '그 아이를 데려가면 안 됩니다…', '엄마 아빠는 널 기다리지 않아…', '형… 나 여기 있어…', '뒤를 돌아보지 마…'];
           audio.broadcastChime(); audio.speakerStatic(1.8, 0.1);
           dialogue(lines[Math.floor(Math.random() * lines.length)], '안내 방송', 4600);
-          st.mental = Math.max(8, st.mental - 2.5); state.fear = Math.max(state.fear, 0.5);
+          st.mental = Math.max(8, st.mental - 2.8); state.fear = Math.max(state.fear, 0.5);
         }
       }
       continue;
@@ -1349,9 +1668,9 @@ function giveUpGhost(g) {
 
 function catchPlayer(ghostId) {
   $('danger-vignette').classList.remove('hot');
-  state.scare = { ghostId, t: 0, dur: 1.5 };
+  state.scare = { ghostId, t: 0, dur: 1.75 };
   setMode('jumpscare');
-  audio.jumpscare(); audio.groan(0.24, 1.4);
+  audio.scream(); audio.groan(0.24, 1.4);
   $('scare-flash').classList.remove('go'); void $('scare-flash').offsetWidth; $('scare-flash').classList.add('go');
   const lines = { mirror: '“같이 놀자… 형…”', librarian: '“정숙하세요.”', pianist: '“형… 들려.”' };
   $('scare-text').textContent = lines[ghostId] || '“형…”';
@@ -1428,6 +1747,8 @@ function updateFlashlight(dt, t) {
   }
   const spotI = state.mode === 'jumpscare' ? 2.0 : (state.mode === 'finale' ? 0.4 : (on ? base * flick * nearFactor : 0));
   f.spot.intensity = Math.max(0, spotI);
+  // v2.1.0: flashlight flicker window right before a face lunges out of the dark
+  if (state.local.flicker && on) { const r = Math.random(); f.spot.intensity *= (r < 0.5 ? 0.05 + Math.random() * 0.1 : 0.25 + Math.random() * 0.55); f.fill.intensity *= 0.4; }
   f.spot.distance = closeUp ? 10 : (hasRecorder ? 32 : 27);
   f.spot.color.setHex(closeUp ? 0xcfe2ea : (hasRecorder ? 0x9fe2ff : 0x86ccff));
   f.fill.intensity = state.mode === 'jumpscare' ? 0.5 : (state.mode === 'finale' ? 0.4 : (on ? 4.5 : 0.4));
@@ -1450,6 +1771,10 @@ function runCues(cues, p) {
       else if (name === 'slam') { audio.doorSlam(0.7); }
       else if (name === 'whisper') { audio.childWhisper(); }
       else if (name === 'dark') { audio.stopAmbient(); audio.groan(0.16, 2.0); }
+      else if (name === 'thunder') { audio.thunder(0.1); $('cut-flash').style.transition = 'none'; $('cut-flash').style.background = '#dfe9ff'; $('cut-flash').style.opacity = '0.85'; setTimeout(() => { $('cut-flash').style.transition = 'opacity 0.55s'; $('cut-flash').style.opacity = '0'; setTimeout(() => { $('cut-flash').style.background = ''; }, 600); }, 110); }
+      else if (name === 'creak') { if (audio.gateCreak) audio.gateCreak(); else audio.doorCreak(); }
+      else if (name === 'heartbeat') { audio.heartbeatBeat(1); }
+      else if (name === 'tick') { audio.tone({ type: 'square', f0: 1400, f1: 1100, dur: 0.03, vol: 0.04 }); }
       else if (name === 'lightback') { audio.startAmbient(); audio.lightsOut(); }
       else if (name === 'twist') { audio.groan(0.24, 2.2); audio.childGiggle(0.14); }
       else if (name === 'rush') { audio.stinger(); audio.multiFootsteps(5, 0.18, 0.3); }
@@ -1515,8 +1840,10 @@ function frame(now) {
       g.g.setJaw(0.85 + Math.sin(sc.t * 30) * 0.1); g.g.headPivot.rotation.z = 0.14 + Math.sin(sc.t * 24) * 0.08;
       g.g.update(dt, t, { phase: sc.t * 2 });
       const hy = g.g.height - 0.12;
-      camera.position.set(g.x + (dx / d) * 0.52, hy + 0.02, g.z + (dz / d) * 0.52);
-      camera.lookAt(g.x, hy, g.z);
+      const jit = 0.05;
+      camera.position.set(g.x + (dx / d) * 0.52 + (Math.random() - 0.5) * jit, hy + 0.02 + (Math.random() - 0.5) * jit, g.z + (dz / d) * 0.52);
+      camera.lookAt(g.x, hy + (Math.random() - 0.5) * jit, g.z);
+      camera.rotation.z += Math.sin(sc.t * 46) * 0.05;
       state.flashlight = true;
       updateFlashlight(dt, t); school.update(dt, t, camera.position);
       renderer.render(scene, camera);
@@ -1531,11 +1858,14 @@ function frame(now) {
   }
 
   if (state.mode === 'play') {
+    if (state.cheapScare) { updateCheapScare(Math.min(0.25, rawDt)); return; }
     state.game.playSeconds += Math.min(0.5, rawDt);
     updatePlayer(dt);
     updateFlashlight(dt, t);
     updateGhosts(dt, t);
     if (state.mode !== 'play') return;
+    updateDirector(dt, t, now);
+    if (state.cheapScare) return;
     school.update(dt, t, camera.position);
     school.updateDoors(dt);
 
@@ -1558,6 +1888,7 @@ function frame(now) {
         state.fear = Math.max(state.fear, 0.35 + state.local.stairStage * 0.08);
         if (state.local.stairStage === 3) dialogue('뒤를 돌아보니 아무도 없다. 그런데 계단 아래 그림자가… 하나 더 늘었다.', '형', 3400);
         if (state.local.stairStage === 5) { audio.childGiggle(0.1); }
+        if (state.local.stairStage >= 2 && !state.director.turnScareDone) { state.director.turnScareDone = true; const tjs = scareFor('turn', 'stair3'); if (tjs) scheduleJumpScare(tjs, 140); }
       }
       state.local.stairYawStart += ((state.player.yaw - state.local.stairYawStart + Math.PI * 3) % (Math.PI * 2) - Math.PI) * Math.min(1, dt * 0.5);
     }
@@ -1723,18 +2054,25 @@ function bindUI() {
     }
   });
   canvas.addEventListener('mousedown', (e) => {
-    if (state.mode !== 'play' || isTouch()) return;
-    if (document.pointerLockElement === canvas) { const f = focusedMarker(); if (f && f.cand.hold) beginHold(f.cand.key); }
+    if (state.mode !== 'play' || isTouch() || state.cheapScare) return;
+    if (document.pointerLockElement === canvas) {
+      const c = raycastCenterInteract() || focusedMarker()?.cand;
+      if (c) { if (c.hold) beginHold(c.key); else void activateCandidate(c); }
+    }
   });
   canvas.addEventListener('mouseup', () => { if (state.hold && !state.hold.done) cancelHold(); });
 
   // touch / screen look zone: drag = look, short tap = direct tap interaction
   const lookZone = $('look-zone');
   lookZone.addEventListener('pointerdown', (e) => {
-    if (state.mode !== 'play' || state.archiveOpen || state.keypad) return;
+    if (state.mode !== 'play' || state.archiveOpen || state.keypad || state.cheapScare) return;
     if (state.player.hidden) return;
     input.look.active = true; input.look.id = e.pointerId; input.look.lastX = e.clientX; input.look.lastY = e.clientY;
     input.look.startX = e.clientX; input.look.startY = e.clientY; input.look.moved = 0; input.look.downT = performance.now();
+    // v2.1.0 — direct 3D object touch: raycast the mesh under the finger/pointer. Holding a 3D locker/stall/shelf also starts the 0.5s gauge.
+    input.look.hitKey = null;
+    const hit3d = raycastInteractAt(e.clientX, e.clientY);
+    if (hit3d) { input.look.hitKey = hit3d.key; if (hit3d.hold) beginHold(hit3d.key); }
     try { lookZone.setPointerCapture(e.pointerId); } catch (_) {}
     e.preventDefault();
   });
@@ -1745,6 +2083,7 @@ function bindUI() {
     if (state.player.hidden) return;
     input.look.moved = Math.max(input.look.moved, Math.hypot(e.clientX - input.look.startX, e.clientY - input.look.startY));
     if (input.look.moved > 10) {
+      if (input.look.hitKey) { if (state.hold) cancelHold(); input.look.hitKey = null; }
       state.player.yaw -= dx * 0.0052;
       state.player.pitch = Math.max(-1.1, Math.min(1.1, state.player.pitch - dy * 0.0045));
     }
@@ -1752,12 +2091,30 @@ function bindUI() {
   const endLook = (e) => {
     if (e.pointerId !== input.look.id) return;
     const wasTap = input.look.moved < 10 && (performance.now() - input.look.downT) < 420;
-    input.look.active = false; input.look.id = null;
-    if (wasTap && state.mode === 'play' && !state.player.hidden) {
+    const hitKey = input.look.hitKey;
+    input.look.active = false; input.look.id = null; input.look.hitKey = null;
+    if (state.mode !== 'play' || state.player.hidden || state.cheapScare) { if (state.hold) cancelHold(); return; }
+    if (hitKey && state.hold && state.hold.key === hitKey) {
+      // released before the 0.5s hold finished
+      cancelHold();
+      if (wasTap && hitKey.startsWith('hide:')) toast('사물함·칸막이·책장은 0.5초 동안 꾹 눌러야 숨는다.', 2200);
+      if (wasTap) return;
+    }
+    if (wasTap) {
       const m = findMarkerAt(e.clientX, e.clientY, 56);
       if (m) {
         if (m.cand.hold) { toast('사물함·칸막이는 0.5초 동안 꾹 눌러야 들어간다.', 2200); }
         else { void activateCandidate(m.cand); }
+        return;
+      }
+      // direct 3D mesh tap/click via THREE.Raycaster (same candidate gating: range, prerequisite, server authority)
+      const c = raycastInteractAt(e.clientX, e.clientY);
+      if (c) {
+        if (c.hold) toast('사물함·칸막이·책장은 0.5초 동안 꾹 눌러야 숨는다.', 2200);
+        else void activateCandidate(c);
+      } else if (hitKey) {
+        const hm = state.markers.get(hitKey);
+        if (hm) { if (hm.cand.hold) toast('사물함·칸막이·책장은 0.5초 동안 꾹 눌러야 숨는다.', 2200); else void activateCandidate(hm.cand); }
       }
     }
   };
@@ -1796,11 +2153,13 @@ function focusedMarker() {
   return best;
 }
 function tryFocusInteract(isKeyDown) {
-  if (state.mode !== 'play') return;
+  if (state.mode !== 'play' || state.cheapScare) return;
   if (state.player.hidden) { exitHide(); return; }
-  const m = focusedMarker(); if (!m) return;
-  if (m.cand.hold) { if (isKeyDown) beginHold(m.cand.key); }
-  else void activateCandidate(m.cand);
+  let c = raycastCenterInteract();
+  if (!c) { const m = focusedMarker(); c = m ? m.cand : null; }
+  if (!c) return;
+  if (c.hold) { if (isKeyDown) beginHold(c.key); }
+  else void activateCandidate(c);
 }
 function isTouch() { return 'ontouchstart' in window || navigator.maxTouchPoints > 0; }
 function toggleMuteUi() {
@@ -1855,6 +2214,18 @@ async function boot() {
     setGhostMode(id, mode) { const g = state.ghosts[id]; if (!g) return; if (mode === 'hidden') setGhostHidden(g); else { g.mode = mode; g.g.root.visible = true; } },
     moveGhost(id, x, z, yaw) { const g = state.ghosts[id]; if (!g) return; g.x = x; g.z = z; if (Number.isFinite(yaw)) g.yaw = yaw; g.g.root.position.set(x, 0, z); g.g.root.rotation.y = g.yaw; },
     interact: tryFocusInteract,
+    raycastAt: (x, y) => { const c = raycastInteractAt(x, y); return c ? { key: c.key, kind: c.kind, id: c.id, label: c.label, hold: c.hold, enabled: c.enabled } : null; },
+    raycastCenter: () => { const c = raycastCenterInteract(); return c ? { key: c.key, kind: c.kind, id: c.id, hold: c.hold } : null; },
+    interactKeysAt: (x, y) => interactKeysAtScreen(x, y).map((e) => e.key),
+    screenOfAnchor: (id) => { const v = school.anchors[id]; if (!v) return null; camera.updateMatrixWorld(); camera.matrixWorldInverse.copy(camera.matrixWorld).invert(); const p = v.clone().project(camera); return { x: (p.x * 0.5 + 0.5) * window.innerWidth, y: (-p.y * 0.5 + 0.5) * window.innerHeight, z: p.z }; },
+    getScare: () => ({ active: !!state.cheapScare, type: state.cheapScare ? state.cheapScare.type : null, p: state.cheapScare ? state.cheapScare.t / state.cheapScare.dur : 0, text: state.cheapScare ? state.cheapScare.text : '', jumpScares: state.director.jumpScares, peeks: state.director.peeks, lastGhost: state.director.lastGhost || null, mental: state.game.mental, pending: state.pendingScares.length, peekActive: !!state.peek, peekType: state.peek ? state.peek.type : null, flicker: !!state.local.flicker, mode: state.mode }),
+    triggerScare: (type, opts) => triggerJumpScare(type, opts || {}),
+    peekNow: (dur) => { const ok = startPeek(performance.now()); if (ok && dur) { state.peek.dur = dur; state.peek.auto = true; } return ok; },
+    peekInfo: () => { const pk = state.peek; if (!pk) return null; camera.updateMatrixWorld(); camera.matrixWorldInverse.copy(camera.matrixWorld).invert(); const v = pk.g.root.position.clone(); v.y = 1.0; const pr = v.project(camera); return { type: pk.type, x: pk.x, z: pk.z, t: pk.t, dur: pk.dur, alert: pk.alert, visible: pk.g.root.visible, inScene: !!pk.g.root.parent, screen: { x: (pr.x * 0.5 + 0.5) * innerWidth, y: (-pr.y * 0.5 + 0.5) * innerHeight, z: pr.z }, player: { x: state.player.x, z: state.player.z, yaw: state.player.yaw } }; },
+    setDirectorTimer: (which, ms) => { state.director[which] = performance.now() + ms; },
+    doorInfo: () => Object.fromEntries(Object.entries(school.doorObjects).map(([k, d]) => [k, { open: d.open, angle: d.angle, dir: d.dir }])),
+    interactableKeysInScene: () => { const set = new Set(); school.root.traverse((o) => { const u = o.userData; if (u && u.interactKey) set.add(u.interactKey); if (u && u.interactKeys) for (const k of u.interactKeys) set.add(k); }); return [...set]; },
+    resetScareCooldown: () => { state.director.cooldownUntil = 0; },
     setFlashlight(on) { state.flashlight = !!on; updateFlashButton(); },
     hud: { updateHud, toast, dialogue, openArchive, closeArchive },
     keypad: () => state.keypad,
@@ -1912,6 +2283,7 @@ async function boot() {
     anchors: () => Object.fromEntries(Object.entries(school.anchors).map(([k, v]) => [k, [v.x, v.y, v.z]])),
     getLocal: () => state.local,
     renderOnce() {
+      if (state.cheapScare) { updateCheapScare(0.016); return; }
       const c = state.cutscene;
       if (c) { const sc = c.type === 'opening' ? opening : ending; sc.update(Math.min(1, c.t / c.dur), 0.016, c.t); renderer.render(sc.scene, sc.camera); }
       else { state._forceRender = true; renderer.render(scene, camera); }

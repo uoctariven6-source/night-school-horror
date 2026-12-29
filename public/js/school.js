@@ -4,6 +4,9 @@ import { T, makeCanvas, makeRng, makeCrayonDrawing, cloneRepeat } from './textur
 import { DOORS, ITEMS, WALLS, STATIC_RECTS, STAIRS, PUZZLE_SPOTS, SPECIAL_SPOTS, HIDE_SPOTS, OBSTACLES, PUZZLE_DATA, CHAPTERS, ZONES } from './worldData.js';
 
 function repTex(tex, rx, ry) { return cloneRepeat(tex, rx, ry); }
+// --- v2.1.0 direct-touch: every interactive 3D object carries its interaction key(s) so THREE.Raycaster in game.js can map a tap/click/aim on the mesh to the same candidate as the 2D marker.
+function tag(obj, ...keys) { obj.userData.interactKeys = [...new Set([...(obj.userData.interactKeys || []), ...keys])]; return obj; }
+const DOOR_OPEN_ANGLE = 1.9; // rad (~109°) — leaf swings fully past perpendicular so the passage is completely clear
 const SERIF = '"Nanum Myeongjo","Batang","Noto Serif KR","Gungseo","Apple SD Gothic Neo",serif';
 const HAND = '"Nanum Pen Script","Nanum Myeongjo","Batang","Apple SD Gothic Neo",serif';
 
@@ -312,6 +315,16 @@ export function buildSchool(scene) {
     plane(root, w, d, floorMat(s.floor, w, d), (x1 + x2) / 2, 0, (z1 + z2) / 2, 0, -Math.PI / 2);
     if (s.ceil) plane(root, w, d, ceilMat(s.ceil, w, d), (x1 + x2) / 2, s.h, (z1 + z2) / 2, 0, Math.PI / 2);
   }
+  // doorway threshold floors — corridor slab and room slab end on different wall planes (z=-2.0 vs -2.15),
+  // so every doorway gets its own floor piece spanning both walls (no dark/void strip in an open doorway).
+  {
+    const doorFloorKind = { classroom: 'wood', office: 'wood', infirmary: 'tile', bathroom: 'tile', science: 'tile', library: 'wood', music: 'wood', broadcast: 'wood', basement: 'concrete' };
+    for (const d of DOORS) {
+      if (d.innerBlock) continue;
+      const [x1, z1, x2, z2] = d.doorway; const w = x2 - x1 + 0.06, dp = z2 - z1 + 0.2;
+      plane(root, w, dp, floorMat(doorFloorKind[d.zone] || 'terrazzo', w, dp), (x1 + x2) / 2, 0.004, (z1 + z2) / 2, 0, -Math.PI / 2);
+    }
+  }
 
   // ==================================================== WALLS
   function wallKindAt(floor, cx, cz) {
@@ -391,6 +404,7 @@ export function buildSchool(scene) {
       box(hinge, 0.1, 0.14, 0.06, simpleMat(0x7a5a22, 0.4, { metal: 0.8 }), 0.06, 1.12, 0.55);
     }
     doorObjects[d.id] = { hinge, leaf, g, open: false, angle: 0, dir: xOri ? (d.zone === 'bathroom' ? -1 : 1) : 1 };
+    tag(g, `door:${d.id}`);
     anchors[d.id] = new THREE.Vector3(cx, 1.15, cz);
   }
 
@@ -528,7 +542,8 @@ export function buildSchool(scene) {
         const m = new THREE.Mesh(new THREE.BoxGeometry(w - 0.03, 1.9, 0.45), lockerMat);
         m.position.set(cx, 0.95, -1.7); g.add(m);
         const plate = makeCreepySign(String(b.start + i), { w: 128, h: 72, fontPx: 52, seed: 300 + b.start + i, bg: '#151b18' });
-        plane(g, 0.2, 0.11, new THREE.MeshBasicMaterial({ map: plate }), cx, 1.62, -1.46);
+        const pm = plane(g, 0.2, 0.11, new THREE.MeshBasicMaterial({ map: plate }), cx, 1.62, -1.46);
+        if (b.start === 1) { tag(m, 'hide:hide_locker_1f'); tag(pm, 'hide:hide_locker_1f'); }
       }
     }
     // benches along south wall
@@ -544,6 +559,7 @@ export function buildSchool(scene) {
     const st = new THREE.Group(); st.position.set(15.4, 0, 0.9); g.add(st);
     for (let i = 0; i < 5; i++) box(st, 0.9, 0.16, 0.3, simpleMat(0x3a3f40, 0.9), 0, 0.08 + i * 0.16, -0.55 + i * 0.26);
     box(st, 0.06, 1.0, 0.06, M.metal([70, 74, 74], 0.7, 35), -0.5, 0.5, -0.1); box(st, 0.06, 1.0, 0.06, M.metal([70, 74, 74], 0.7, 36), 0.5, 0.5, -0.1);
+    tag(st, 'stairs:s_1f_2f_up');
     signPlane(g, '계단', 15.4, 2.2, -1.95, 0, 0.9, 0.3, { seed: 57, fontPx: 120 });
     // basement iron door on east wall + sign
     const bd = new THREE.Group(); bd.position.set(20.0, 0, 0.0); g.add(bd);
@@ -552,6 +568,7 @@ export function buildSchool(scene) {
     const bsp = new THREE.Mesh(new THREE.PlaneGeometry(1.9, 0.44), new THREE.MeshBasicMaterial({ map: bsign, transparent: true, toneMapped: false }));
     bsp.position.set(19.97, 2.25, 0); bsp.rotation.y = -Math.PI / 2; g.add(bsp);
     box(bd, 0.05, 0.5, 0.6, simpleMat(0x15181a, 0.7), -0.1, 1.15, 0);
+    tag(bd, 'stairs:s_1f_b1_down'); tag(bsp, 'stairs:s_1f_b1_down');
     // bulletin board & notices
     plane(g, 2.6, 1.6, new THREE.MeshStandardMaterial({ map: T.bulletin(), roughness: 0.9, emissive: 0x14100a, emissiveIntensity: 0.85 }), -6.5, 1.6, 1.83, Math.PI);
     box(g, 2.7, 0.06, 0.05, M.woodDark(), -6.5, 2.45, 1.84); box(g, 2.7, 0.06, 0.05, M.woodDark(), -6.5, 0.75, 1.84);
@@ -577,11 +594,13 @@ export function buildSchool(scene) {
     // blackboard
     box(g, 5.5, 2.15, 0.1, M.woodDark(), -16, 1.65, -9.82);
     blackboardMesh = plane(g, 5.2, 1.95, bbDefault, -16, 1.65, -9.76);
+    tag(blackboardMesh, 'special:blackboard');
     box(g, 5.3, 0.06, 0.16, M.woodDark(), -16, 0.6, -9.7);
     for (let i = 0; i < 6; i++) box(g, 0.08, 0.018, 0.018, simpleMat(i % 2 ? 0xd8d4c4 : 0xd8c050, 0.9), -17.6 + i * 0.55 + rng() * 0.2, 0.64, -9.7, rng() * 0.6);
     // classroom rule poster (east wall, class_notice anchor at [-12.5,-7.3])
     const ruleTex = makePaperNote({ w: 520, h: 680, title: '우리 반 규칙', seed: 91, fontScale: 0.062, lines: ['1. 우리 반 친구들은', '   키 순서대로 앉습니다.', '2. 칠판 앞 선생님을', '   바라보지 마십시오.', '3. 아래층에는 가지 마십시오.'], stamp: '1-1' });
     plane(g, 0.95, 1.25, new THREE.MeshStandardMaterial({ map: ruleTex, roughness: 0.9, emissive: 0x18160f, emissiveIntensity: 0.75 }), -12.2, 1.7, -7.3, -Math.PI / 2);
+    tag(g.children[g.children.length - 1], 'special:class_notice');
     // teacher desk
     box(g, 1.4, 0.08, 0.8, M.wood(), -16, 0.8, -8.5);
     box(g, 1.25, 0.72, 0.68, M.woodDark(), -16, 0.38, -8.5);
@@ -607,6 +626,7 @@ export function buildSchool(scene) {
       const pm = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.19), plateMat); pm.position.set(0, 0.8, 0.265); pm.rotation.x = -0.5; dg.add(pm);
       // little drawers
       box(dg, 0.24, 0.025, 0.32, M.paper(2350 + slot, { w: 160, h: 220 }), (rng() - 0.5) * 0.3, 0.76, (rng() - 0.5) * 0.1, rng() * 0.6);
+      tag(dg, `puzzle:p1_desk${slot}`);
     }
     for (let idx = 0; idx < 6; idx++) {
       const d = PUZZLE_DATA.p1.desks[idx];
@@ -686,21 +706,24 @@ export function buildSchool(scene) {
     const curtMat = new THREE.MeshStandardMaterial({ color: 0xa8b4b0, roughness: 0.95, transparent: true, opacity: 0.92, side: THREE.DoubleSide, emissive: 0x101418, emissiveIntensity: 0.5 });
     const cutGeo = new THREE.PlaneGeometry(0.75, 1.95, 8, 1);
     { const p = cutGeo.attributes.position; for (let i = 0; i < p.count; i++) p.setZ(i, Math.sin(p.getX(i) * 14) * 0.035); cutGeo.computeVertexNormals(); }
-    const curtainL = new THREE.Mesh(cutGeo, curtMat); curtainL.position.set(3.95, 1.27, -6.05); g.add(curtainL);
+    const curtainL = new THREE.Mesh(cutGeo, curtMat); curtainL.position.set(3.95, 1.27, -6.05); g.add(curtainL); tag(curtainL, 'special:curtain');
     curtainPivot.position.set(4.4, 1.27, -6.05); g.add(curtainPivot);
-    const curtainR = new THREE.Mesh(cutGeo, curtMat); curtainR.position.set(0.38, 0, 0); curtainPivot.add(curtainR);
+    const curtainR = new THREE.Mesh(cutGeo, curtMat); curtainR.position.set(0.38, 0, 0); curtainPivot.add(curtainR); tag(curtainR, 'special:curtain');
     // medicine cabinet (north-west corner) with keypad lock prop
-    box(g, 1.5, 2.0, 0.72, simpleMat(0x9fa6a2, 0.5, { metal: 0.25 }), -1.1, 1.0, -9.48);
-    box(g, 1.3, 0.85, 0.05, simpleMat(0x7a8280, 0.4, { metal: 0.4 }), -1.1, 1.42, -9.1);
-    box(g, 0.34, 0.44, 0.06, simpleMat(0x1c2224, 0.5), -0.35, 1.3, -9.06);
-    plane(g, 0.28, 0.12, new THREE.MeshStandardMaterial({ color: 0x0c1418, emissive: 0x5fd6a0, emissiveIntensity: 0.9 }), -0.35, 1.42, -9.02);
-    for (let i = 0; i < 3; i++) box(g, 0.05, 0.05, 0.02, simpleMat(0xb0b4ac, 0.4, { metal: 0.4 }), -0.44 + i * 0.09, 1.24, -9.02);
-    signPlane(g, '약품장', -1.1, 2.06, -9.1, 0, 0.8, 0.26, { seed: 101, fontPx: 120 });
+    const cabG = new THREE.Group(); g.add(cabG);
+    box(cabG, 1.5, 2.0, 0.72, simpleMat(0x9fa6a2, 0.5, { metal: 0.25 }), -1.1, 1.0, -9.48);
+    box(cabG, 1.3, 0.85, 0.05, simpleMat(0x7a8280, 0.4, { metal: 0.4 }), -1.1, 1.42, -9.1);
+    box(cabG, 0.34, 0.44, 0.06, simpleMat(0x1c2224, 0.5), -0.35, 1.3, -9.06);
+    plane(cabG, 0.28, 0.12, new THREE.MeshStandardMaterial({ color: 0x0c1418, emissive: 0x5fd6a0, emissiveIntensity: 0.9 }), -0.35, 1.42, -9.02);
+    for (let i = 0; i < 3; i++) box(cabG, 0.05, 0.05, 0.02, simpleMat(0xb0b4ac, 0.4, { metal: 0.4 }), -0.44 + i * 0.09, 1.24, -9.02);
+    signPlane(cabG, '약품장', -1.1, 2.06, -9.1, 0, 0.8, 0.26, { seed: 101, fontPx: 120 });
+    tag(cabG, 'puzzle:p2_lock');
     // nurse desk with medicine log (hint for p2) & anchor infirmary_log [-0.1,-4.0]
     box(g, 1.6, 0.07, 0.8, M.wood(), 0.2, 0.82, -4.1);
     box(g, 1.4, 0.74, 0.68, M.woodDark(), 0.2, 0.42, -4.1);
     const logTex = makePaperNote({ w: 520, h: 640, title: '투약 기록', seed: 105, fontScale: 0.06, bg: '#dcd4bc', lines: ['오전 · 3명', '점심 후 · 2명', '오후 · 1명', '', '자물쇠는 이 순서대로.'], stamp: '3·2·1' });
     plane(g, 0.44, 0.54, new THREE.MeshStandardMaterial({ map: logTex, roughness: 0.9, emissive: 0x18160f, emissiveIntensity: 0.8, side: THREE.DoubleSide }), -0.1, 0.87, -4.0, 0, -Math.PI / 2 + 0.04);
+    tag(g.children[g.children.length - 1], 'special:infirmary_log');
     // sink (west wall), IV stand, cross poster, medicine shelf
     box(g, 0.45, 0.5, 2.0, simpleMat(0x8a9090, 0.4, { metal: 0.3 }), -1.62, 0.45, -5.8);
     cyl(g, 0.015, 0.015, 0.28, simpleMat(0x9a9f9c, 0.3, { metal: 0.8 }), -1.45, 0.9, -5.8, 8, 0, 0.4);
@@ -729,7 +752,8 @@ export function buildSchool(scene) {
       const mirMat = new THREE.MeshStandardMaterial({ map: T.mirror(), emissiveMap: T.mirror(), emissive: 0x8fa8b8, emissiveIntensity: 0.72, roughness: 0.15, metalness: 0.15 });
       const mir = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 1.05), mirMat);
       mir.position.set(7.172, 1.65, z); mir.rotation.y = Math.PI / 2; g.add(mir); mirrors.push(mir);
-      box(g, 0.03, 1.15, 1.0, simpleMat(0x2a302e, 0.6), 7.15, 1.65, z);
+      tag(mir, 'special:mirror');
+      tag(box(g, 0.03, 1.15, 1.0, simpleMat(0x2a302e, 0.6), 7.15, 1.65, z), 'special:mirror');
       // dried handprint on the mirror
       if (i === 1) { const hp = new THREE.Mesh(new THREE.PlaneGeometry(0.3, 0.36), new THREE.MeshBasicMaterial({ map: T.blood(), transparent: true, opacity: 0.55, depthWrite: false })); hp.position.set(7.16, 1.55, z + 0.12); hp.rotation.y = Math.PI / 2; g.add(hp); }
     }
@@ -738,11 +762,12 @@ export function buildSchool(scene) {
     mirrorGazeSprite.position.set(7.24, 1.6, 5.2); mirrorGazeSprite.scale.set(0.85, 0.85, 1); g.add(mirrorGazeSprite);
     // stalls
     const partMat = simpleMat(0x2e3e38, 0.75);
-    for (const z of [3.2, 4.25, 5.3, 6.35, 7.4]) box(g, 0.85, 2.05, 0.05, partMat, 12.42, 1.025, z);
+    for (const z of [3.2, 4.25, 5.3, 6.35, 7.4]) tag(box(g, 0.85, 2.05, 0.05, partMat, 12.42, 1.025, z), 'hide:hide_stall');
     for (let i = 0; i < 4; i++) {
       const zc = 3.725 + i * 1.05; const open = i === 2;
       const dg = new THREE.Group(); dg.position.set(12.0, 0, zc - 0.5); g.add(dg); dg.rotation.y = open ? -1.15 : -0.04 + (rng() - 0.5) * 0.06;
       box(dg, 0.04, 1.95, 0.95, simpleMat(0x2a3832, 0.75), 0.02, 1.05, 0.5);
+      tag(dg, 'hide:hide_stall');
       const t = new THREE.Group(); t.position.set(-0.32, 0, 0.5); dg.add(t);
       cyl(t, 0.19, 0.16, 0.4, simpleMat(0xbfc4be, 0.35), 0, 0.2, 0, 14);
       box(t, 0.4, 0.42, 0.18, simpleMat(0xbfc4be, 0.35), 0, 0.55, 0.22);
@@ -766,7 +791,7 @@ export function buildSchool(scene) {
     const lockerMat = new THREE.MeshStandardMaterial({ map: lockerMaps.map, bumpMap: lockerMaps.bumpMap, bumpScale: 0.35, roughnessMap: lockerMaps.roughnessMap, roughness: 1, metalness: 0.55, emissive: new THREE.Color(0x04080a), emissiveIntensity: 1 });
     for (const b of [{ x1: 64.0, x2: 66.2, n: 3, start: 21 }, { x1: 77.6, x2: 80.2, n: 3, start: 26 }, { x1: 93.4, x2: 96.0, n: 3, start: 31 }]) {
       const w = (b.x2 - b.x1) / b.n;
-      for (let i = 0; i < b.n; i++) { const cx = b.x1 + w * (i + 0.5); const m = new THREE.Mesh(new THREE.BoxGeometry(w - 0.03, 1.9, 0.45), lockerMat); m.position.set(cx, 0.95, -1.7); g.add(m); }
+      for (let i = 0; i < b.n; i++) { const cx = b.x1 + w * (i + 0.5); const m = new THREE.Mesh(new THREE.BoxGeometry(w - 0.03, 1.9, 0.45), lockerMat); m.position.set(cx, 0.95, -1.7); g.add(m); if (b.start === 21) tag(m, 'hide:hide_locker_2f'); }
     }
     // bench
     box(g, 2.2, 0.06, 0.5, M.wood(), 81.9, 0.46, 1.55);
@@ -787,8 +812,10 @@ export function buildSchool(scene) {
     plane(g, 2.6, 1.5, new THREE.MeshStandardMaterial({ map: T.bulletin(), roughness: 0.9, emissive: 0x14100a, emissiveIntensity: 0.8 }), 86.5, 1.65, 1.83, Math.PI);
     // stair portals: down at 62.0, up at 97.8
     for (const [px, label, seed] of [[62.0, '1층 계단', 71], [97.8, '3층 계단', 73]]) {
-      for (let i = 0; i < 4; i++) box(g, 0.9, 0.14, 0.3, simpleMat(0x3a3f40, 0.9), px, 0.07 + i * 0.14, 0.8 - i * 0.26);
-      box(g, 0.06, 0.95, 0.06, M.metal([70, 74, 74], 0.7, 37), px - 0.5, 0.48, 0.85); box(g, 0.06, 0.95, 0.06, M.metal([70, 74, 74], 0.7, 38), px + 0.5, 0.48, 0.85);
+      const portalG = new THREE.Group(); g.add(portalG);
+      for (let i = 0; i < 4; i++) box(portalG, 0.9, 0.14, 0.3, simpleMat(0x3a3f40, 0.9), px, 0.07 + i * 0.14, 0.8 - i * 0.26);
+      box(portalG, 0.06, 0.95, 0.06, M.metal([70, 74, 74], 0.7, 37), px - 0.5, 0.48, 0.85); box(portalG, 0.06, 0.95, 0.06, M.metal([70, 74, 74], 0.7, 38), px + 0.5, 0.48, 0.85);
+      tag(portalG, px === 62.0 ? 'stairs:s_2f_1f_down' : 'stairs:s_2f_3f_up');
       signPlane(g, label, px, 2.25, -1.95, 0, 1.15, 0.32, { seed, fontPx: 120 });
     }
     // wet footprints / blood trail on 2F corridor
@@ -842,15 +869,15 @@ export function buildSchool(scene) {
     // light & shadow apparatus on west wall: 3 glass mirror plates (해/달/별)
     const syms = [['sun', '해', -6.6, 131], ['moon', '달', -5.2, 133], ['star', '별', -3.8, 135]];
     for (const [sym, label, z, seed] of syms) {
-      box(g, 0.08, 1.15, 0.95, M.woodDark(), 66.24, 1.5, z);
+      tag(box(g, 0.08, 1.15, 0.95, M.woodDark(), 66.24, 1.5, z), `puzzle:p3_${sym}`);
       const p = new THREE.Mesh(new THREE.PlaneGeometry(0.86, 1.0), new THREE.MeshBasicMaterial({ map: makeSymbolTexture(sym, label, seed), toneMapped: false }));
-      p.position.set(66.3, 1.5, z); p.rotation.y = Math.PI / 2; g.add(p);
+      p.position.set(66.3, 1.5, z); p.rotation.y = Math.PI / 2; g.add(p); tag(p, `puzzle:p3_${sym}`);
       // little spotlight rail below each plate
       box(g, 0.24, 0.06, 0.5, metal, 66.5, 0.9, z);
     }
     // poster with the sun→moon→star picture (science_poster anchor [76.7,-5.4])
     const postTex = makePaperNote({ w: 520, h: 680, title: '빛과 그림자', seed: 111, fontScale: 0.062, bg: '#cfc7ae', lines: ['해가 지면 달이 뜨고,', '달이 지면 별이 빛난다.', '해 → 달 → 별'], stamp: '순서' });
-    plane(g, 0.95, 1.25, new THREE.MeshStandardMaterial({ map: postTex, roughness: 0.9, emissive: 0x18160f, emissiveIntensity: 0.78 }), 76.78, 1.65, -5.4, -Math.PI / 2);
+    tag(plane(g, 0.95, 1.25, new THREE.MeshStandardMaterial({ map: postTex, roughness: 0.9, emissive: 0x18160f, emissiveIntensity: 0.78 }), 76.78, 1.65, -5.4, -Math.PI / 2), 'special:science_poster');
     // specimen shelf on west wall north
     box(g, 0.7, 2.0, 2.0, M.woodDark(), 66.5, 1.0, -8.7);
     for (let r = 0; r < 3; r++) { box(g, 0.64, 0.03, 1.9, M.wood(), 66.5, 0.5 + r * 0.5, -8.7); for (let c = 0; c < 3; c++) { cyl(g, 0.075, 0.075, 0.24, M.glass(0x8fd8c0, 0.32), 66.5, 0.64 + r * 0.5, -9.3 + c * 0.6, 12); sph(g, 0.04, simpleMat(rng() < 0.5 ? 0x4a2a2c : 0x3a4a2a, 0.6), 66.5, 0.64 + r * 0.5, -9.3 + c * 0.6, 1, 1.2, 0.8); } }
@@ -862,33 +889,44 @@ export function buildSchool(scene) {
   {
     const g = new THREE.Group(); root.add(g);
     const shelfMat = M.woodDark();
-    function bookshelf(x1, x2, z1, z2, shelves, h, label) {
+    function bookshelf(x1, x2, z1, z2, shelves, h, label, keys = []) {
+      const sg = new THREE.Group(); g.add(sg);
       const cx = (x1 + x2) / 2, cz = (z1 + z2) / 2, w = x2 - x1, d = z2 - z1;
-      box(g, w, h, d, shelfMat, cx, h / 2, cz);
+      box(sg, w, h, d, shelfMat, cx, h / 2, cz);
       for (let r = 0; r < shelves; r++) {
         const y = 0.28 + r * (h - 0.4) / shelves;
-        box(g, w - 0.12, 0.03, d + 0.04, M.wood(), cx, y, cz + 0.02);
+        box(sg, w - 0.12, 0.03, d + 0.04, M.wood(), cx, y, cz + 0.02);
         for (let c = 0; c < Math.floor(w / 0.16); c++) {
           if (rng() < 0.12) continue;
           const col = [0x2a3a4a, 0x4a2a2a, 0x2a4a3a, 0x4a4a2a, 0x3a2a4a][Math.floor(rng() * 5)];
-          box(g, 0.1 + rng() * 0.04, 0.26 + rng() * 0.1, 0.22, simpleMat(col, 0.85), x1 + 0.14 + c * 0.16, y + 0.17, cz + 0.03, 0, 0, rng() < 0.15 ? 0.16 : 0);
+          box(sg, 0.1 + rng() * 0.04, 0.26 + rng() * 0.1, 0.22, simpleMat(col, 0.85), x1 + 0.14 + c * 0.16, y + 0.17, cz + 0.03, 0, 0, rng() < 0.15 ? 0.16 : 0);
         }
       }
-      const tag = makeCreepySign(label, { w: 512, h: 140, fontPx: 92, seed: 150 + label.length, bg: '#1a1612' });
-      const tm = new THREE.Mesh(new THREE.PlaneGeometry(Math.min(w * 0.8, 1.5), 0.3), new THREE.MeshBasicMaterial({ map: tag, transparent: true, toneMapped: false }));
-      tm.position.set(cx, h + 0.22, z2 + 0.06); g.add(tm);
+      const tagTex = makeCreepySign(label, { w: 512, h: 140, fontPx: 92, seed: 150 + label.length, bg: '#1a1612' });
+      const tm = new THREE.Mesh(new THREE.PlaneGeometry(Math.min(w * 0.8, 1.5), 0.3), new THREE.MeshBasicMaterial({ map: tagTex, transparent: true, toneMapped: false }));
+      tm.position.set(cx, h + 0.22, z2 + 0.06); sg.add(tm);
       // top shelf label (5단 / 3단 / 1단)
       const st = makeCreepySign(`${shelves}단`, { w: 256, h: 128, fontPx: 76, seed: 160 + shelves, bg: '#161a18' });
       const sm = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.25), new THREE.MeshBasicMaterial({ map: st, transparent: true, toneMapped: false }));
-      sm.position.set(cx, h * 0.55, z2 + 0.06); g.add(sm);
+      sm.position.set(cx, h * 0.55, z2 + 0.06); sg.add(sm);
+      if (keys.length) tag(sg, ...keys);
+      return sg;
     }
-    bookshelf(82.6, 85.4, -9.85, -9.2, 5, 2.9, '높은 책장');
-    bookshelf(89.6, 92.4, -9.85, -9.2, 3, 2.0, '중간 책장');
-    bookshelf(82.6, 85.6, -5.4, -4.8, 1, 0.85, '낮은 책장');
+    bookshelf(82.6, 85.4, -9.85, -9.2, 5, 2.9, '높은 책장', ['puzzle:p4_high']);
+    bookshelf(89.6, 92.4, -9.85, -9.2, 3, 2.0, '중간 책장', ['puzzle:p4_mid']);
+    const lowShelf = bookshelf(82.6, 85.6, -5.4, -4.8, 1, 0.85, '낮은 책장', ['puzzle:p4_low', 'special:library_plaque']);
     // '시각' book on the low shelf
     const bookMat = new THREE.MeshStandardMaterial({ map: makeBookSpine('시각', '#4a3a2a'), roughness: 0.8, emissive: 0x1a1610, emissiveIntensity: 0.9 });
     lowBookMesh = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.34, 0.26), bookMat);
-    lowBookMesh.position.set(84.1, 0.55, -4.88); g.add(lowBookMesh);
+    lowBookMesh.position.set(84.1, 0.55, -4.88); lowShelf.add(lowBookMesh);
+    // shelf nook used as the library hiding spot (hide:hide_shelf) — a small end-shelf jutting south from the low shelf
+    {
+      const hideShelf = new THREE.Group(); g.add(hideShelf);
+      box(hideShelf, 0.23, 1.05, 1.2, shelfMat, 85.865, 0.525, -6.0);
+      for (let r = 0; r < 2; r++) { box(hideShelf, 0.27, 0.03, 1.16, M.wood(), 85.865, 0.32 + r * 0.42, -6.0); for (let c = 0; c < 6; c++) box(hideShelf, 0.16, 0.26, 0.12, simpleMat([0x2a3a4a, 0x4a2a2a, 0x2a4a3a][(r + c) % 3], 0.85), 85.865, 0.48 + r * 0.42, -6.5 + c * 0.2, 0, 0, 0.08); }
+      box(hideShelf, 0.27, 0.05, 1.16, M.woodDark(), 85.865, 0.02, -6.0);
+      tag(hideShelf, 'hide:hide_shelf');
+    }
     // reading table + librarian desk
     box(g, 2.2, 0.07, 0.8, M.wood(), 89.3, 0.78, -7.2); for (const sx of [88.4, 90.2]) for (const sz of [-7.5, -6.9]) cyl(g, 0.03, 0.03, 0.76, M.woodDark(), sx, 0.38, sz, 8);
     box(g, 1.8, 0.07, 0.8, M.wood(), 90.5, 0.8, -4.2); box(g, 1.6, 0.72, 0.66, M.woodDark(), 90.5, 0.4, -4.2);
@@ -911,15 +949,17 @@ export function buildSchool(scene) {
     for (let i = 0; i < 7; i++) box(g, 0.36, 0.16, 1.6, simpleMat(0x34393a, 0.9), 144.5 + i * 0.4, 0.08 + i * 0.16, -1.1);
     box(g, 0.06, 1.0, 3.3, M.metal([70, 74, 74], 0.7, 39), 145.0, 0.6, -1.1);
     // down portal decor near 157,0: stairs going down
-    for (let i = 0; i < 4; i++) box(g, 0.9, 0.14, 0.3, simpleMat(0x3a3f40, 0.9), 157.0, -0.02 - i * 0.1, 0.7 + i * 0.26);
-    box(g, 0.06, 0.95, 0.06, M.metal([70, 74, 74], 0.7, 40), 156.5, 0.48, 0.85); box(g, 0.06, 0.95, 0.06, M.metal([70, 74, 74], 0.7, 41), 157.5, 0.48, 0.85);
+    const downG = new THREE.Group(); g.add(downG);
+    for (let i = 0; i < 4; i++) box(downG, 0.9, 0.14, 0.3, simpleMat(0x3a3f40, 0.9), 157.0, -0.02 - i * 0.1, 0.7 + i * 0.26);
+    box(downG, 0.06, 0.95, 0.06, M.metal([70, 74, 74], 0.7, 40), 156.5, 0.48, 0.85); box(downG, 0.06, 0.95, 0.06, M.metal([70, 74, 74], 0.7, 41), 157.5, 0.48, 0.85);
+    tag(downG, 'stairs:s_3f_2f_down');
     signPlane(g, '2층 계단', 157.0, 2.25, -1.95, 0, 1.15, 0.32, { seed: 181, fontPx: 120 });
     // lockers & bench
     const lockerMaps = T.locker();
     const lockerMat = new THREE.MeshStandardMaterial({ map: lockerMaps.map, bumpMap: lockerMaps.bumpMap, bumpScale: 0.35, roughnessMap: lockerMaps.roughnessMap, roughness: 1, metalness: 0.55, emissive: new THREE.Color(0x04080a), emissiveIntensity: 1 });
     for (const b of [{ x1: 164.0, x2: 166.0, n: 3, start: 41 }, { x1: 174.0, x2: 177.0, n: 4, start: 46 }]) {
       const w = (b.x2 - b.x1) / b.n;
-      for (let i = 0; i < b.n; i++) { const cx = b.x1 + w * (i + 0.5); const m = new THREE.Mesh(new THREE.BoxGeometry(w - 0.03, 1.9, 0.45), lockerMat); m.position.set(cx, 0.95, -1.7); g.add(m); }
+      for (let i = 0; i < b.n; i++) { const cx = b.x1 + w * (i + 0.5); const m = new THREE.Mesh(new THREE.BoxGeometry(w - 0.03, 1.9, 0.45), lockerMat); m.position.set(cx, 0.95, -1.7); g.add(m); if (b.start === 46) tag(m, 'hide:hide_locker_3f'); }
     }
     box(g, 1.8, 0.06, 0.5, M.wood(), 161.3, 0.46, 1.55);
     for (const sx of [160.6, 162.0]) box(g, 0.06, 0.44, 0.44, M.metal([60, 64, 66], 0.5, 23), sx, 0.22, 1.55);
@@ -945,28 +985,34 @@ export function buildSchool(scene) {
   {
     const g = new THREE.Group(); root.add(g);
     // piano [155.6..158.8, -8.8..-7.0]
+    const pianoG = new THREE.Group(); g.add(pianoG);
     const pianoMat = simpleMat(0x121316, 0.35, { metal: 0.15 });
-    box(g, 3.2, 1.05, 1.5, pianoMat, 157.2, 0.55, -8.05);
-    box(g, 3.2, 0.36, 0.7, pianoMat, 157.2, 1.24, -8.45);
-    box(g, 3.0, 0.05, 0.24, simpleMat(0xd8d4c8, 0.4), 157.2, 0.95, -7.32);
-    for (let i = 0; i < 20; i++) box(g, 0.085, 0.03, 0.1, simpleMat(0x0a0a0c, 0.4), 155.95 + i * 0.132, 0.985, -7.38);
+    box(pianoG, 3.2, 1.05, 1.5, pianoMat, 157.2, 0.55, -8.05);
+    box(pianoG, 3.2, 0.36, 0.7, pianoMat, 157.2, 1.24, -8.45);
+    box(pianoG, 3.0, 0.05, 0.24, simpleMat(0xd8d4c8, 0.4), 157.2, 0.95, -7.32);
+    for (let i = 0; i < 20; i++) box(pianoG, 0.085, 0.03, 0.1, simpleMat(0x0a0a0c, 0.4), 155.95 + i * 0.132, 0.985, -7.38);
     // bench
-    box(g, 1.3, 0.08, 0.42, pianoMat, 157.2, 0.5, -6.55);
-    for (const sx of [156.7, 157.7]) box(g, 0.08, 0.48, 0.36, pianoMat, sx, 0.25, -6.55);
+    box(pianoG, 1.3, 0.08, 0.42, pianoMat, 157.2, 0.5, -6.55);
+    for (const sx of [156.7, 157.7]) box(pianoG, 0.08, 0.48, 0.36, pianoMat, sx, 0.25, -6.55);
+    tag(pianoG, 'puzzle:p5_piano');
     // sheet music stand
     plane(g, 0.7, 0.46, new THREE.MeshStandardMaterial({ map: makePaperNote({ w: 420, h: 300, title: '오늘의 연주', seed: 191, fontScale: 0.075, bg: '#ddd6c2', lines: ['피아노 → 종 → 오르골', '(순서를 틀리면 처음부터)'] }), roughness: 0.9, emissive: 0x1a1810, emissiveIntensity: 0.8, side: THREE.DoubleSide }), 157.2, 1.33, -7.72, 0, -0.3);
     // bell stand [149.2..150.4, -9.0..-8.2] at anchor 149.8,-8.6
-    box(g, 0.9, 0.08, 0.6, M.woodDark(), 149.8, 0.82, -8.6);
-    cyl(g, 0.05, 0.06, 0.8, M.metal([80, 76, 60], 0.5, 91), 149.8, 0.4, -8.6, 12);
+    const bellG = new THREE.Group(); g.add(bellG);
+    box(bellG, 0.9, 0.08, 0.6, M.woodDark(), 149.8, 0.82, -8.6);
+    cyl(bellG, 0.05, 0.06, 0.8, M.metal([80, 76, 60], 0.5, 91), 149.8, 0.4, -8.6, 12);
     const bellMat = simpleMat(0xb8963a, 0.3, { metal: 0.75, emissive: 0x201a06, ei: 0.8 });
-    const bell = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.24, 0.34, 20, 1, true), bellMat); bell.position.set(149.8, 1.12, -8.6); g.add(bell);
-    sph(g, 0.045, bellMat, 149.8, 1.32, -8.6); cyl(g, 0.018, 0.018, 0.2, M.woodDark(), 149.8, 1.4, -8.6, 8);
+    const bell = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.24, 0.34, 20, 1, true), bellMat); bell.position.set(149.8, 1.12, -8.6); bellG.add(bell);
+    sph(bellG, 0.045, bellMat, 149.8, 1.32, -8.6); cyl(bellG, 0.018, 0.018, 0.2, M.woodDark(), 149.8, 1.4, -8.6, 8);
+    tag(bellG, 'puzzle:p5_bell');
     // music box table [149.4..150.8, -4.4..-3.4] anchor 150.1,-3.9
-    box(g, 1.4, 0.07, 1.0, M.wood(), 150.1, 0.78, -3.9);
-    for (const sx of [149.5, 150.7]) for (const sz of [-4.25, -3.55]) cyl(g, 0.025, 0.025, 0.76, M.woodDark(), sx, 0.38, sz, 8);
-    box(g, 0.42, 0.24, 0.3, M.woodDark(), 150.1, 0.94, -3.9, 0.2);
-    box(g, 0.3, 0.05, 0.22, simpleMat(0xb03030, 0.6, { emissive: 0x1c0606, ei: 0.7 }), 150.1, 1.07, -3.88, 0.2);
-    cyl(g, 0.025, 0.018, 0.08, simpleMat(0xb8963a, 0.3, { metal: 0.7 }), 149.86, 0.98, -3.78, 10, 0, 0, Math.PI / 2);
+    const boxG = new THREE.Group(); g.add(boxG);
+    box(boxG, 1.4, 0.07, 1.0, M.wood(), 150.1, 0.78, -3.9);
+    for (const sx of [149.5, 150.7]) for (const sz of [-4.25, -3.55]) cyl(boxG, 0.025, 0.025, 0.76, M.woodDark(), sx, 0.38, sz, 8);
+    box(boxG, 0.42, 0.24, 0.3, M.woodDark(), 150.1, 0.94, -3.9, 0.2);
+    box(boxG, 0.3, 0.05, 0.22, simpleMat(0xb03030, 0.6, { emissive: 0x1c0606, ei: 0.7 }), 150.1, 1.07, -3.88, 0.2);
+    cyl(boxG, 0.025, 0.018, 0.08, simpleMat(0xb8963a, 0.3, { metal: 0.7 }), 149.86, 0.98, -3.78, 10, 0, 0, Math.PI / 2);
+    tag(boxG, 'puzzle:p5_musicbox');
     // chairs rows & music stands
     for (let r = 0; r < 2; r++) for (let c = 0; c < 3; c++) {
       const cx = 152.1 + c * 1.0, cz = -6.1 - r * 1.4;
@@ -977,6 +1023,7 @@ export function buildSchool(scene) {
     // wall framed composers (dark portraits) & blackboard with the sequence
     const sheetTex = makePaperNote({ w: 640, h: 440, title: '악보판', seed: 193, fontScale: 0.08, bg: '#1a2420', ink: '#d8d4c0', lines: ['♪ 피아노', '♪ 종', '♪ 오르골', '이 순서대로 울리면 문이 열린다.'], stamp: '연주' });
     plane(g, 1.7, 1.15, new THREE.MeshStandardMaterial({ map: sheetTex, roughness: 0.9, emissive: 0x141812, emissiveIntensity: 0.8 }), 152.6, 1.7, -9.76);
+    tag(g.children[g.children.length - 1], 'special:music_sheet');
     signPlane(g, '음악실', 154.0, 2.9, -9.82 + 0.17, 0, 1.2, 0.36, { seed: 195, fontPx: 130 });
     for (const [px, seed] of [[150.2, 1101], [153.2, 1102], [158.2, 1103]]) plane(g, 0.8, 1.0, new THREE.MeshStandardMaterial({ map: T.painting(seed, 2), roughness: 0.9, emissive: 0x0c1014, emissiveIntensity: 0.75 }), px, 1.9, -9.78);
   }
@@ -987,22 +1034,24 @@ export function buildSchool(scene) {
   let tvGlow = null;
   {
     const g = new THREE.Group(); root.add(g);
+    const consoleG = new THREE.Group(); g.add(consoleG);
     const desktop = simpleMat(0x22282c, 0.6);
-    box(g, 4.6, 0.08, 2.45, desktop, 168.1, 0.82, -8.62);
-    box(g, 4.3, 0.76, 2.2, M.metal([56, 62, 66], 0.5, 101), 168.1, 0.42, -8.62);
+    box(consoleG, 4.6, 0.08, 2.45, desktop, 168.1, 0.82, -8.62);
+    box(consoleG, 4.3, 0.76, 2.2, M.metal([56, 62, 66], 0.5, 101), 168.1, 0.42, -8.62);
     // monitors & mixer & mic
     for (const [mx, mz, ry] of [[166.6, -8.9, 0.2], [168.2, -8.95, 0], [169.8, -8.9, -0.2]]) {
-      box(g, 0.72, 0.46, 0.06, simpleMat(0x12161a, 0.4), mx, 1.22, mz); box(g, 0.1, 0.16, 0.08, simpleMat(0x12161a, 0.5), mx, 0.94, mz - 0.05);
+      box(consoleG, 0.72, 0.46, 0.06, simpleMat(0x12161a, 0.4), mx, 1.22, mz); box(consoleG, 0.1, 0.16, 0.08, simpleMat(0x12161a, 0.5), mx, 0.94, mz - 0.05);
       const scr = new THREE.Mesh(new THREE.PlaneGeometry(0.62, 0.36), new THREE.MeshStandardMaterial({ color: 0x0a1a20, emissive: new THREE.Color(0x3fa8c8), emissiveIntensity: 0.9, roughness: 0.3 }));
-      scr.position.set(mx, 1.22, mz + 0.035); scr.rotation.y = ry; g.add(scr);
+      scr.position.set(mx, 1.22, mz + 0.035); scr.rotation.y = ry; consoleG.add(scr);
       if (mx === 168.2) tvScreen = scr;
     }
-    box(g, 1.3, 0.08, 0.5, simpleMat(0x1c2226, 0.6), 167.6, 0.9, -7.7);
-    for (let i = 0; i < 8; i++) box(g, 0.03, 0.03, 0.16, simpleMat(0x9aa4a8, 0.4, { metal: 0.6 }), 167.05 + i * 0.16, 0.97, -7.7);
+    box(consoleG, 1.3, 0.08, 0.5, simpleMat(0x1c2226, 0.6), 167.6, 0.9, -7.7);
+    for (let i = 0; i < 8; i++) box(consoleG, 0.03, 0.03, 0.16, simpleMat(0x9aa4a8, 0.4, { metal: 0.6 }), 167.05 + i * 0.16, 0.97, -7.7);
     // microphone
-    cyl(g, 0.06, 0.07, 0.03, simpleMat(0x1a1e20, 0.5), 168.3, 0.88, -7.85, 12);
-    cyl(g, 0.012, 0.012, 0.34, M.metal([100, 104, 104], 0.3, 103), 168.3, 1.06, -7.85, 8);
-    sph(g, 0.05, simpleMat(0x22282a, 0.6), 168.3, 1.26, -7.78, 1, 1.2, 1);
+    cyl(consoleG, 0.06, 0.07, 0.03, simpleMat(0x1a1e20, 0.5), 168.3, 0.88, -7.85, 12);
+    cyl(consoleG, 0.012, 0.012, 0.34, M.metal([100, 104, 104], 0.3, 103), 168.3, 1.06, -7.85, 8);
+    sph(consoleG, 0.05, simpleMat(0x22282a, 0.6), 168.3, 1.26, -7.78, 1, 1.2, 1);
+    tag(consoleG, 'special:broadcast_console');
     // console-on-air sign (red)
     const onAirMat = new THREE.MeshBasicMaterial({ map: makeCreepySign('ON AIR', { w: 512, h: 160, fontPx: 110, bg: '#2a0c0c', fg: '#ff6a5a', seed: 211 }), toneMapped: false });
     const oa = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 0.34), onAirMat); oa.position.set(167.0, 2.35, -9.74); g.add(oa);
@@ -1072,7 +1121,7 @@ export function buildSchool(scene) {
       m.position.set(ws.x, ws.y, ws.z); m.rotation.y = ws.ry; m.rotation.z = (rng() - 0.5) * 0.08; g.add(m);
       // small tape strip / pin shadow
       box(g, ws.w * 0.95, 0.018, 0.02, simpleMat(0x141414, 0.8), ws.x, ws.y + ws.h * 0.47, ws.z, ws.ry);
-      basementDrawings.push(m);
+      basementDrawings.push(m); tag(m, 'special:basement_photos');
     }
     // ---- locked room interior: small chair, toy, picture (back side), hanging bulb
     box(g, 0.8, 0.05, 0.8, M.wood(), 247.5, 0.36, -4.5);
@@ -1099,11 +1148,20 @@ export function buildSchool(scene) {
     g.add(new THREE.Mesh(new THREE.SphereGeometry(0.001, 4, 4), basementBulb));
     g.userData.bulbMat = bulbMat;
     // keypad lock panel beside locked room door (on inner room west wall at z=-2.15)
-    box(g, 0.12, 0.42, 0.32, simpleMat(0x1c2224, 0.5, { metal: 0.4 }), 244.5, 1.25, -2.15);
-    plane(g, 0.22, 0.1, new THREE.MeshStandardMaterial({ color: 0x0a1418, emissive: 0x5fd6c0, emissiveIntensity: 0.9 }), 244.43, 1.36, -2.15, -Math.PI / 2);
-    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) box(g, 0.02, 0.035, 0.05, simpleMat(0x9aa09e, 0.4, { metal: 0.5 }), 244.43, 1.27 - r * 0.055, -2.24 + c * 0.08);
+    const lockG = new THREE.Group(); g.add(lockG);
+    box(lockG, 0.12, 0.42, 0.32, simpleMat(0x1c2224, 0.5, { metal: 0.4 }), 244.5, 1.25, -2.15);
+    plane(lockG, 0.22, 0.1, new THREE.MeshStandardMaterial({ color: 0x0a1418, emissive: 0x5fd6c0, emissiveIntensity: 0.9 }), 244.43, 1.36, -2.15, -Math.PI / 2);
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) box(lockG, 0.02, 0.035, 0.05, simpleMat(0x9aa09e, 0.4, { metal: 0.5 }), 244.43, 1.27 - r * 0.055, -2.24 + c * 0.08);
+    tag(lockG, 'puzzle:p6_lock');
     signPlane(g, '잠긴 방', 244.58, 2.15, -3.2, Math.PI / 2, 1.0, 0.3, { seed: 331, fontPx: 120, warn: true, bg: '#221614' });
     signPlane(g, '지하 창고', 232.5, 2.5, -6.84 + 0.17, 0, 1.2, 0.36, { seed: 333, fontPx: 130, warn: true, bg: '#1a1414' });
+    // stairs back up to 1F at the west wall (interact anchor [230, 0])
+    const upG = new THREE.Group(); g.add(upG);
+    box(upG, 0.14, 2.3, 1.5, M.metal([62, 68, 70], 0.7, 117), 228.36, 1.15, 0);
+    box(upG, 0.2, 0.18, 1.9, M.woodDark(), 228.4, 2.38, 0);
+    box(upG, 0.2, 2.42, 0.14, M.woodDark(), 228.4, 1.21, -0.86); box(upG, 0.2, 2.42, 0.14, M.woodDark(), 228.4, 1.21, 0.86);
+    for (let i = 0; i < 4; i++) box(upG, 0.5, 0.14, 0.3, simpleMat(0x3a3f40, 0.9), 228.8 + i * 0.26, 0.07 + i * 0.05, 0);
+    tag(upG, 'stairs:s_b1_1f_up');
   }
 
   // ==================================================== CLUE VISUALS (18 items)
@@ -1154,6 +1212,7 @@ export function buildSchool(scene) {
   const glowTexCyan = glowSpriteTexture('140,214,255');
   function addClueVisual(id, mesh, pos, { spriteSize = 0.55, lightTo = null } = {}) {
     mesh.position.set(pos.x, pos.y, pos.z); root.add(mesh);
+    tag(mesh, `item:${id}`);
     const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexCyan, color: 0xbfe8ff, transparent: true, opacity: 0.6, depthWrite: false, blending: THREE.AdditiveBlending }));
     sp.position.set(pos.x, pos.y + 0.08, pos.z); sp.scale.set(spriteSize, spriteSize, 1); root.add(sp);
     clueVisuals[id] = { mesh, sprite: sp, baseY: pos.y, taken: false };
@@ -1277,11 +1336,11 @@ export function buildSchool(scene) {
   function setDoorOpen(id, instant = false) {
     const d = doorObjects[id]; if (!d) return;
     d.open = true;
-    if (instant) { d.angle = d.dir * 1.85; d.hinge.rotation.y = d.angle; }
+    if (instant) { d.angle = d.dir * DOOR_OPEN_ANGLE; d.hinge.rotation.y = d.angle; }
   }
   function updateDoors(dt) {
     for (const id in doorObjects) {
-      const d = doorObjects[id]; const target = d.open ? d.dir * 1.85 : 0;
+      const d = doorObjects[id]; const target = d.open ? d.dir * DOOR_OPEN_ANGLE : 0;
       if (Math.abs(d.angle - target) > 0.001) { d.angle += (target - d.angle) * Math.min(1, dt * 3.2); d.hinge.rotation.y = d.angle; }
     }
   }

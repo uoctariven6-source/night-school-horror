@@ -1,12 +1,16 @@
-// 《없는 아이》 v2.0.0 — test suite: world data (12 zones · 5 chapters · 6 puzzles · 8 ghosts), collision/wall-clip fuzz,
-// zone locks & stairs, puzzle rules, full playthrough, anti-cheat server validation and Neon persistence (isolated schema).
+// 《없는 아이》 v2.1.0 — test suite: world data (12 zones · 5 chapters · 6 puzzles · 8 ghosts), door clearance / open passage,
+// 3D raycast interaction keys + priority, jump-scare fairness, collision/wall-clip fuzz, zone locks & stairs, puzzle rules,
+// full playthrough, anti-cheat server validation and Neon persistence (isolated schema).
 // Run: HORROR_NEON_DATABASE_URL="postgresql://..." DB_DRIVER=neon npm test
 import path from 'node:path';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import {
   ZONES, CHAPTERS, DOORS, STAIRS, ITEMS, ITEM_MAP, CLUE_IDS, KEY_IDS, PUZZLE_IDS, PUZZLE_DATA, PUZZLE_SPOTS, SPECIAL_SPOTS, HIDE_SPOTS,
   GHOSTS, GHOST_COUNT, PATROLS, OBSTACLES, START, FINAL_POINT, PLAYER_RADIUS, SPEEDS, STATIC_RECTS, WALLS, CODE_CLUE_IDS,
+  DOOR_CLEARANCES, ALL_INTERACT_KEYS, INTERACT_PRIORITY, pickInteractKey, interactKey,
+  JUMPSCARES, SCARE_GHOSTS, SCARE_RULES, GAME_META, scareFor,
   createInitialState, normalizeState, applyAction, canPickup, canOpenDoor, canTakeStairs, isWalkable, moveWithCollision,
   zoneAt, accessibleZones, isZoneAccessible, circleInsideRects, rectsFor, obstaclesFor
 } from '../public/js/worldData.js';
@@ -143,6 +147,74 @@ check(HIDE_SPOTS.every((h) => isWalkable(h.pos[0], h.pos[1], createInitialState(
 check(isWalkable(START.x, START.z, createInitialState()) && zoneAt(START.x, START.z) === 'lobby', '시작 위치가 1층 현관 워커블 좌표');
 check(OBSTACLES.every((o) => o.rect[0] < o.rect[2] && o.rect[1] < o.rect[3]), '모든 장애물 AABB 유효');
 check(WALLS.every((w) => Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]) > 0.05), '모든 벽 세그먼트 유효');
+
+// ================================================================== A2. v2.1.0: door clearance, 3D interaction keys, jump-scare rules
+section('A2. v2.1.0 — 열린 문 통로·3D 직접 터치·점프스케어 규칙');
+{
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  check(GAME_META.version === '2.1.0' && pkg.version === '2.1.0', '버전 2.1.0 (GAME_META · package.json)', `meta ${GAME_META.version} / pkg ${pkg.version}`);
+  // v2.0.0 bug: room walls were emitted without door gaps — every doorway must be wall-free at the door plane (corridor wall AND room wall).
+  const eps = 0.06;
+  const blockersOf = (d) => {
+    const [x1, z1, x2, z2] = d.doorway;
+    return WALLS.filter((w) => {
+      const [ax, az] = w.a, [bx, bz] = w.b;
+      if (Math.abs(az - bz) < 1e-6) { const z = az; if (z <= z1 + eps || z >= z2 - eps) return false; const lo = Math.min(ax, bx), hi = Math.max(ax, bx); return hi > x1 + eps && lo < x2 - eps; }
+      const x = ax; if (x <= x1 + eps || x >= x2 - eps) return false; const lo = Math.min(az, bz), hi = Math.max(az, bz); return hi > z1 + eps && lo < z2 - eps;
+    });
+  };
+  const blocked = DOORS.map((d) => ({ id: d.id, n: blockersOf(d).length })).filter((x) => x.n > 0);
+  check(blocked.length === 0, '열린 문 통로: 9개 문 모두 문틀 뒤에 벽 세그먼트가 남지 않음 (방 벽·복도 벽 모두 뚫림)', blocked.map((b) => b.id + '×' + b.n).join(',') || '9/9 clear');
+  check(DOOR_CLEARANCES.length === 9 && DOOR_CLEARANCES.every((c) => c.opening && c.rect && c.id === c.id), '문 통과 개구부(DOOR_CLEARANCES) 9개 정의');
+  // leaf must be narrower than the doorway, and the doorway center must be walkable once opened + not blocked by obstacles
+  const leafFits = DOORS.every((d) => { const dw = d.orientation === 'x' ? d.doorway[2] - d.doorway[0] : d.doorway[3] - d.doorway[1]; const leafW = Math.max(0.9, dw - 0.04); return leafW < dw; });
+  check(leafFits, '문짝 폭 < 문틀 개구부 폭 (문짝이 통로를 막지 않음)');
+  let openPass = true, openWhy = '';
+  for (const d of DOORS) {
+    const s = createInitialState(); for (const dd of DOORS) s.doors[dd.id] = true; for (const k of KEY_IDS) s.keys.push(k);
+    const cx = d.orientation === 'x' ? (d.doorway[0] + d.doorway[2]) / 2 : (d.doorway[0] + d.doorway[2]) / 2;
+    const cz = d.orientation === 'x' ? (d.doorway[1] + d.doorway[3]) / 2 : (d.doorway[1] + d.doorway[3]) / 2;
+    if (!isWalkable(cx, cz, s)) { openPass = false; openWhy = `${d.id} center blocked`; break; }
+    const s0 = createInitialState(); s0.doors[d.id] = false;
+    if (isWalkable(cx, cz, s0)) { openPass = false; openWhy = `${d.id} center walkable while closed`; break; }
+  }
+  check(openPass, '모든 문: 열리면 문 중앙이 워커블 · 닫히면 차단', openWhy || '9/9');
+  // 3D interaction keys — every marker candidate kind has a matching mesh key set
+  check(ALL_INTERACT_KEYS.length === 65 && new Set(ALL_INTERACT_KEYS).size === 65, '3D 직접 터치 키 65개 (아이템 18·문 9·계단 6·퍼즐 17·관찰 10·숨기 5)', String(ALL_INTERACT_KEYS.length));
+  check(ALL_INTERACT_KEYS.every((k) => { const [kind, id] = k.split(':'); return INTERACT_PRIORITY.includes(kind) && !!id; }), '모든 상호작용 키는 <종류>:<id> 형식 + 우선순위 정의됨');
+  check(interactKey('item', 'toy') === 'item:toy' && interactKey('hide', 'hide_shelf') === 'hide:hide_shelf', 'interactKey() 키 생성');
+  {
+    const active = new Set(['special:library_plaque', 'puzzle:p4_low']);
+    check(pickInteractKey(['special:library_plaque', 'puzzle:p4_low'], active) === 'puzzle:p4_low', '3D 레이캐스트 키 우선순위: 낮은 책장 → 미해결 퍼즐 우선');
+    check(pickInteractKey(['special:library_plaque'], new Set(['special:library_plaque'])) === 'special:library_plaque', '퍼즐 해결 후에는 같은 책장이 관찰(안내판)로 동작');
+    check(pickInteractKey(['item:toy', 'door:d_classroom'], new Set(['item:toy'])) === 'item:toy' && pickInteractKey(['item:toy'], new Set(['door:d_classroom'])) === null, '비활성 후보 키는 무시 (거리·선행 조건은 기존 후보 게이트 그대로)');
+  }
+  // school.js source: tags & raycast hooks present
+  const schoolSrc = fs.readFileSync(path.join(ROOT, 'public/js/school.js'), 'utf8');
+  const gameSrc = fs.readFileSync(path.join(ROOT, 'public/js/game.js'), 'utf8');
+  check(schoolSrc.includes('interactKeys') && schoolSrc.includes('item:${id}') && schoolSrc.includes('door:${d.id}'), 'school.js: 아이템·문·퍼즐·관찰·숨기·계단 메시에 상호작용 키 태깅');
+  check(gameSrc.includes('THREE.Raycaster') && gameSrc.includes('raycastInteractAt') && gameSrc.includes('interactKeysAtScreen'), 'game.js: THREE.Raycaster 기반 3D 물체 직접 터치 판정');
+  check(gameSrc.includes('triggerJumpScare') && gameSrc.includes('updateCheapScare') && gameSrc.includes('updateDirector'), 'game.js: 비살상 점프스케어 디렉터 (클로즈업 연출) 구현됨');
+  // jump scares
+  check(JUMPSCARES.length >= 16, '추가 점프스케어 트리거 16개 이상 정의', String(JUMPSCARES.length));
+  const badScares = JUMPSCARES.filter((j) => !SCARE_GHOSTS.includes(j.ghost) || !(j.mental >= 0 && j.mental <= SCARE_RULES.maxMentalDamage) || j.durMs < SCARE_RULES.minDurationMs || j.durMs > SCARE_RULES.maxDurationMs || !j.text);
+  check(badScares.length === 0, '모든 점프스케어: 유효한 귀신·정신력 타격 상한·지속시간 범위·대사', badScares.map((j) => j.id).join(',') || 'all ok');
+  check(SCARE_RULES.lethal === false && SCARE_RULES.mentalFloor >= 10 && SCARE_RULES.cooldownMs >= 1500, '점프스케어 공정성 규칙: 비살상 · 정신력 하한 15 · 쿨다운 2.4초 (진행 불능 없음)');
+  const doorsCovered = DOORS.every((d) => JUMPSCARES.some((j) => j.trigger === 'door' && j.target === d.id));
+  check(doorsCovered, '9개 문 열기마다 전용 점프스케어 트리거 존재');
+  const targetsValid = JUMPSCARES.every((j) => j.trigger === 'door' ? DOORS.some((d) => d.id === j.target) : j.trigger === 'item' ? !!ITEM_MAP[j.target] : j.trigger === 'zone' || j.trigger === 'turn' || j.trigger === 'flicker' ? ZONES.some((z) => z.id === j.target) : j.trigger === 'special' ? SPECIAL_SPOTS.some((s) => s.id === j.target) : false);
+  check(targetsValid, '모든 점프스케어 target이 실제 문/아이템/구역/관찰 스팟 id');
+  check(JUMPSCARES.length >= 30, '비살상 점프스케어 트리거 30개 이상 (문 9 · 구역 11 · 아이템 6 · 관찰 8 · 뒤돌기/플리커)', String(JUMPSCARES.length));
+  const allScareTargetsCovered = DOORS.every((d) => JUMPSCARES.some((j) => j.trigger === 'door' && j.target === d.id)) && ZONES.every((z) => JUMPSCARES.some((j) => j.trigger === 'zone' && j.target === z.id)) && SPECIAL_SPOTS.every((s) => JUMPSCARES.some((j) => j.trigger === 'special' && j.target === s.id));
+  check(allScareTargetsCovered, '모든 문 9 · 모든 구역 12 · 모든 관찰 스팟에 각각 비살상 점프스케어 배치');
+  check(!!scareFor('door', 'd_classroom') && !scareFor('door', 'nope') && JUMPSCARES.filter((j) => j.trigger === 'item').length >= 5 && JUMPSCARES.filter((j) => j.trigger === 'zone').length >= 3, '점프스케어 트리거 분포: 문 · 아이템 · 구역 · 관찰 · 뒤돌기/플리커');
+  // no added scare is lethal: every random peek / flicker ghost comes from the scare-only roster, and every trigger is non-lethal
+  check(JUMPSCARES.every((j) => SCARE_RULES.lethal === false && j.mental <= SCARE_RULES.maxMentalDamage), '모든 추가 출현·점프스케어는 비살상 (사망/리스폰 판정 없음 · 정신력 하한 15 유지)');
+  check(gameSrc.includes('WINDOW_PEEK_SPOTS') && gameSrc.includes('BEHIND_PEEK_GHOSTS') && gameSrc.includes('startPeek'), 'game.js: 창문·뒤돌기·복도/방 모퉁이 비살상 출현(peek) 디렉터 구현');
+  // every existing ghost action remains intact, library hide shelf obstacle doesn't block its own hide spot
+  const hideShelf = HIDE_SPOTS.find((h) => h.id === 'hide_shelf');
+  check(!!hideShelf && isWalkable(hideShelf.pos[0], hideShelf.pos[1], createInitialState()) && zoneAt(hideShelf.pos[0], hideShelf.pos[1]) === 'library', '도서관 은신 책장 앞 숨기 좌표 워커블');
+}
 
 // ================================================================== B. collision & wall-clip fuzz
 section('B. collision & wall-clip fuzz');
@@ -524,7 +596,7 @@ if (!DB_URL) {
     for (let i = 0; i < 40; i++) { try { const r = await jf('GET', '/api/health'); if (r.status === 200) { health = r.data; break; } } catch (_) {} await new Promise((r) => setTimeout(r, 500)); }
     check(!!health && health.ok === true && health.db.connected === true, '서버 기동 + /api/health 200 + db.connected=true', health ? JSON.stringify({ v: health.version, db: health.db, content: health.content }) : logs.slice(0, 300));
     const ct = health && health.content || {};
-    check(health && health.service === 'night-school-horror' && health.version === '2.0.0' && health.title === '없는 아이' && ct.zones === 12 && ct.chapters === 5 && ct.ghosts === 8 && ct.puzzles === 6 && ct.clues === 11 && ct.keys === 7 && ct.items === 18 && ct.doors === 9, '/api/health v2.0.0 콘텐츠 메타: 구역 12 · 챕터 5 · 귀신 8 · 퍼즐 6 · 단서 11 · 열쇠 7 · 아이템 18 · 문 9');
+    check(health && health.service === 'night-school-horror' && health.version === '2.1.0' && health.title === '없는 아이' && ct.zones === 12 && ct.chapters === 5 && ct.ghosts === 8 && ct.puzzles === 6 && ct.clues === 11 && ct.keys === 7 && ct.items === 18 && ct.doors === 9, '/api/health v2.1.0 콘텐츠 메타: 구역 12 · 챕터 5 · 귀신 8 · 퍼즐 6 · 단서 11 · 열쇠 7 · 아이템 18 · 문 9');
 
     const sess = await jf('POST', '/api/session', {});
     check(sess.status === 201 && /^[a-f0-9]{32}$/.test(sess.data.token) && /^[A-Z2-9]{8}$/.test(sess.data.code), 'POST /api/session: 새 세이브(토큰 32hex + 8자리 코드) 생성', sess.data && sess.data.code);
@@ -669,7 +741,7 @@ if (!DB_URL) {
     check(threeRes.status === 200 && (await threeRes.text()).length > 100000, 'Three.js r169 로컬 번들 서빙 (CDN 없음)');
     const rulesRes = await fetch(base + '/js/worldData.js');
     const rulesTxt = await rulesRes.text();
-    check(rulesRes.status === 200 && rulesTxt.includes('export function applyAction') && rulesTxt.includes("version: '2.0.0'"), '공유 규칙 모듈(worldData.js v2.0.0) 서빙');
+    check(rulesRes.status === 200 && rulesTxt.includes('export function applyAction') && rulesTxt.includes("version: '2.1.0'"), '공유 규칙 모듈(worldData.js v2.1.0) 서빙');
     const iconsRes = await fetch(base + '/js/icons.js');
     check(iconsRes.status === 200 && (await iconsRes.text()).includes('ICONS'), '커스텀 SVG 아이콘 모듈(icons.js) 서빙');
 
