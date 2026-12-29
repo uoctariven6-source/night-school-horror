@@ -1,7 +1,7 @@
 {
   "name": "night-school-horror",
-  "version": "2.1.1",
-  "description": "《없는 아이》 (THE MISSING CHILD) v2.1.1 — 3D 1인칭 학교 공포 게임 (Three.js r169 WebGL, 세마고등학교 12구역·5챕터·퍼즐 6종·귀신 8종 + 실제 공포 사진 6장 내장 3D 귀신 얼굴·점프스케어 클로즈업·비정상 자세(천장 거꾸로 매달리기·바닥 기어가기·벽 기울기) 및 끊기는 스톱모션 모션·비살상 점프스케어·3D 물체 직접 터치·Neon Postgres 세이브·Render Free)",
+  "version": "2.1.2",
+  "description": "《없는 아이》 (THE MISSING CHILD) v2.1.2 — 3D 1인칭 학교 공포 게임 (Three.js r169 WebGL, 세마고등학교 12구역·5챕터·퍼즐 6종·귀신 8종 + 실제 공포 사진 6장 내장 3D 귀신 얼굴·점프스케어 클로즈업·비정상 자세(천장 거꾸로 매달리기·바닥 기어가기·벽 기울기) 및 끊기는 스톱모션 모션·비살상 점프스케어·3D 물체 직접 터치·Neon Postgres 세이브·Render Free)",
   "type": "module",
   "main": "server.js",
   "scripts": {

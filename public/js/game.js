@@ -1783,37 +1783,41 @@ function updateGhosts(dt, t) {
         g.noteT -= dt;
         if (g.noteT <= 0) { g.noteT = 1.1 + Math.random() * 0.8; if (d < 16) audio.pianoNote([0, 3, 5, 7, 10, 12][Math.floor(Math.random() * 6)] - 12, d < 9 ? 0.14 : 0.06, 1.4); }
         if (zone === 'music' && !p.hidden) {
-          const hear = p.sprinting ? 8.6 : (p.moving > 0.25 ? 3.8 : 0);
+          // v2.1.2 — 완화: 달리기 6.2m · 걷기 2.3m(살살 걸으면 p.moving <= 0.45라 들리지 않음)
+          const hear = p.sprinting ? 6.2 : (p.moving > 0.45 ? 2.3 : 0);
           if (hear && d < hear) { g.mode = 'chase'; g.lostTimer = 0; g.chaseTime = 0; audio.pianoNote(24, 0.26, 0.5); audio.stinger(); $('danger-vignette').classList.add('hot'); toast('발소리를 들었다! 피아노 치는 아이의 고개가 돌아간다!', 3000); }
         }
       } else if (g.mode === 'search') {
+        // v2.1.2 — 수색 대기 3.2→1.8초, 수색 이동 2.4→1.8
         g.lostTimer += dt;
         if (g.lastNoise) {
           const dd = Math.hypot(g.lastNoise.x - g.x, g.lastNoise.z - g.z);
-          if (dd < 0.5 || g.lostTimer > 3.2) { g.mode = 'return'; }
-          else moveGhostToward(g, g.lastNoise.x, g.lastNoise.z, 2.4 * dt * ghostStutter(g, dt, 0.6));
+          if (dd < 0.5 || g.lostTimer > 1.8) { g.mode = 'return'; }
+          else moveGhostToward(g, g.lastNoise.x, g.lastNoise.z, 1.8 * dt * ghostStutter(g, dt, 0.6));
         } else g.mode = 'return';
       } else if (g.mode === 'return') {
+        // v2.1.2 — 복귀 2.2→1.8
         const dx = GHOST_DEFS.pianist.spawn[0] - g.x, dz = GHOST_DEFS.pianist.spawn[1] - g.z, dd = Math.hypot(dx, dz);
         if (dd < 0.35) { g.mode = 'idle'; g.noteT = 0.6; }
-        else moveGhostToward(g, GHOST_DEFS.pianist.spawn[0], GHOST_DEFS.pianist.spawn[1], 2.2 * dt * ghostStutter(g, dt, 0.5));
+        else moveGhostToward(g, GHOST_DEFS.pianist.spawn[0], GHOST_DEFS.pianist.spawn[1], 1.8 * dt * ghostStutter(g, dt, 0.5));
       } else if (g.mode === 'chase') {
+        // v2.1.2 — 난이도 하향: 추격 3.3→2.2 · 잡힘 0.95→0.82 · 멈춰서 따돌리기(0.55초) · 정신력 2.6→1.5
         g.chaseTime += dt;
         if (p.hidden || zone !== 'music') g.lostTimer += dt; else if (d > 13) g.lostTimer += dt; else g.lostTimer = Math.max(0, g.lostTimer - dt * 0.4);
-        // sound hunter: freezes if the player stands perfectly still nearby
-        if (!p.sprinting && p.moving < 0.08 && d > 2.0 && zone === 'music') g.ignoreT += dt; else g.ignoreT = Math.max(0, g.ignoreT - dt * 2);
-        if (g.lostTimer > 2.8) { g.mode = 'return'; $('danger-vignette').classList.remove('hot'); }
-        else if (g.ignoreT > 1.1) { g.mode = 'search'; g.lostTimer = 0; g.lastNoise = { x: p.x, z: p.z }; $('danger-vignette').classList.remove('hot'); audio.whisper(1.2, 0.14); }
+        // sound hunter: if the player stops moving and keeps distance, the pianist quickly loses them
+        if (!p.sprinting && p.moving < 0.14 && d > 1.35 && zone === 'music') g.ignoreT += dt; else g.ignoreT = Math.max(0, g.ignoreT - dt * 2);
+        if (g.lostTimer > 1.6) { g.mode = 'return'; $('danger-vignette').classList.remove('hot'); }
+        else if (g.ignoreT > 0.55) { g.mode = 'search'; g.lostTimer = 0; g.lastNoise = { x: p.x, z: p.z }; $('danger-vignette').classList.remove('hot'); audio.whisper(1.2, 0.14); }
         else if (!p.hidden) {
-          if (d > 0.95) {
-            const step = 3.3 * dt * ghostStutter(g, dt, 1); const ox = g.x, oz = g.z;
+          if (d > 0.82) {
+            const step = 2.2 * dt * ghostStutter(g, dt, 1); const ox = g.x, oz = g.z;
             moveGhostToward(g, p.x, p.z, step);
             if (Math.hypot(g.x - ox, g.z - oz) < step * 0.2) g.stuck += dt; else g.stuck = Math.max(0, g.stuck - dt);
             if (g.stuck > 1.8) { g.mode = 'search'; g.stuck = 0; g.lostTimer = 0; $('danger-vignette').classList.remove('hot'); }
           }
-          st.mental = Math.max(5, st.mental - 2.6 * dt);
+          st.mental = Math.max(5, st.mental - 1.5 * dt);
         }
-        if (g.mode === 'chase' && !p.hidden && d < 0.95 && state.mode === 'play') { catchPlayer('pianist'); return; }
+        if (g.mode === 'chase' && !p.hidden && d < 0.82 && state.mode === 'play') { catchPlayer('pianist'); return; }
       }
       gh.root.visible = true; gh.root.position.set(g.x, 0, g.z); gh.root.rotation.y = g.yaw;
       const chasing = g.mode === 'chase';
@@ -1917,7 +1921,8 @@ function updatePlayer(dt) {
   else p.stamina = Math.min(100, p.stamina + dt * (moving ? 7 : 14));
   $('stamina-fill').style.width = `${p.stamina}%`;
   const speed = sprinting ? SPEEDS.sprint : SPEEDS.walk;
-  p.sprinting = sprinting; p.moving = moving ? (sprinting ? 1 : 0.5) : 0;
+  // v2.1.2 — 아날로그 조이스틱은 기울인 만큼만 반영(살살 걷기 moving < 0.45 → 피아노 치는 아이가 발소리를 못 들음)
+  p.sprinting = sprinting; p.moving = moving ? (sprinting ? 1 : 0.5 * Math.min(1, mag)) : 0;
   if (moving) {
     const sin = Math.sin(p.yaw), cos = Math.cos(p.yaw);
     const wx = ix * cos + iz * sin, wz = -ix * sin + iz * cos;

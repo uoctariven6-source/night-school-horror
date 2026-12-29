@@ -1,4 +1,4 @@
-// 《없는 아이》 v2.1.1 — test suite: world data (12 zones · 5 chapters · 6 puzzles · 8 ghosts), door clearance / open passage,
+// 《없는 아이》 v2.1.2 — test suite: world data (12 zones · 5 chapters · 6 puzzles · 8 ghosts), door clearance / open passage,
 // 3D raycast interaction keys + priority, jump-scare fairness, collision/wall-clip fuzz, zone locks & stairs, puzzle rules,
 // full playthrough, anti-cheat server validation and Neon persistence (isolated schema).
 // Run: HORROR_NEON_DATABASE_URL="postgresql://..." DB_DRIVER=neon npm test
@@ -154,7 +154,7 @@ check(WALLS.every((w) => Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]) > 0.05), '
 section('A2. v2.1.0 — 열린 문 통로·3D 직접 터치·점프스케어 규칙');
 {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  check(GAME_META.version === '2.1.1' && pkg.version === '2.1.1', '버전 2.1.1 (GAME_META · package.json)', `meta ${GAME_META.version} / pkg ${pkg.version}`);
+  check(GAME_META.version === '2.1.2' && pkg.version === '2.1.2', '버전 2.1.2 (GAME_META · package.json)', `meta ${GAME_META.version} / pkg ${pkg.version}`);
   // v2.0.0 bug: room walls were emitted without door gaps — every doorway must be wall-free at the door plane (corridor wall AND room wall).
   const eps = 0.06;
   const blockersOf = (d) => {
@@ -265,6 +265,37 @@ section('A3. v2.1.1 — 실제 귀신 사진 6장 내장 · 3D 얼굴/점프스�
     const r2 = applyAction(r1.state, { type: 'sync', pos: { x: START.x, z: START.z, yaw: 0 }, scareFired: ['peek_turn:lobby', 'flicker:lobby'] });
     check(r1.ok && r2.ok && JSON.stringify(r2.state.scareFired) === JSON.stringify(['js_zone_lobby', 'peek_turn:lobby', 'flicker:lobby']), 'applyAction sync: scareFired 합집합 누적 (제거 없음 · 중복 없음)', JSON.stringify(r2.state && r2.state.scareFired));
   }
+}
+
+// ================================================================== A4. v2.1.2: music room (pianist) difficulty reduction
+section('A4. v2.1.2 — 음악실(피아노 치는 아이) 난이도 하향');
+{
+  const gameSrc = fs.readFileSync(path.join(ROOT, 'public/js/game.js'), 'utf8');
+  const a = gameSrc.indexOf('// ================= PIANIST (sound hunter)');
+  const b = gameSrc.indexOf('// ================= ANNOUNCER');
+  const pia = (a >= 0 && b > a) ? gameSrc.slice(a, b) : '';
+  check(pia.length > 1000, 'game.js: 피아니스트 블록 추출');
+  // idle hearing
+  check(pia.includes("p.sprinting ? 6.2 : (p.moving > 0.45 ? 2.3 : 0)"), 'idle 소리 감지: 달리기 8.6→6.2 · 걷기 3.8→2.3 · p.moving > 0.45 일 때만 걷기 감지(살살 걸으면 안 들림)');
+  check(!pia.includes('8.6') && !pia.includes('3.8'), 'idle 옛 감지 거리(8.6 / 3.8) 잔존 없음');
+  check(gameSrc.includes('p.moving = moving ? (sprinting ? 1 : 0.5 * Math.min(1, mag)) : 0'), '아날로그 조이스틱은 기울기만큼 moving 반영 (절반 기울기 0.25 < 0.45 → 살살 걸으면 감지 거리 0)');
+  // chase tuning
+  check(pia.includes('if (d > 0.82) {\n            const step = 2.2 * dt * ghostStutter(g, dt, 1)'), 'chase 속도 3.3→2.2 · 추격 정지 거리 = 잡힘 판정 0.82 (사거리 공백 없음)');
+  check(pia.includes('!p.hidden && d < 0.82 && state.mode === \'play\') { catchPlayer(\'pianist\')'), '잡힘 판정 d < 0.95→0.82');
+  check(!pia.includes('3.3 * dt') && !pia.includes('d < 0.95') && !pia.includes('d > 0.95'), 'chase 옛 속도(3.3) · 옛 판정(0.95) 잔존 없음');
+  check(pia.includes('g.lostTimer > 1.6) { g.mode = \'return\''), '추격 중 방 밖/숨기 이탈: lostTimer > 2.8→1.6 이면 복귀');
+  check(pia.includes('!p.sprinting && p.moving < 0.14 && d > 1.35 && zone === \'music\') g.ignoreT += dt') && pia.includes('g.ignoreT > 0.55'), '멈춰서 따돌리기: !sprinting · moving < 0.14 · d > 1.35 · music → ignoreT 0.55초면 search 전환');
+  check(pia.includes('st.mental - 1.5 * dt'), '추격 중 정신력 감소 2.6→1.5 /s');
+  check(!pia.includes('st.mental - 2.6 * dt') && !pia.includes('g.ignoreT > 1.1'), '옛 정신력 감소(2.6) · 옛 따돌리기(1.1초) 잔존 없음');
+  // search / return
+  check(pia.includes("if (dd < 0.5 || g.lostTimer > 1.8) { g.mode = 'return'; }"), 'search 대기 시간 3.2→1.8초');
+  check(pia.includes('1.8 * dt * ghostStutter(g, dt, 0.6)'), 'search 이동 속도 2.4→1.8');
+  check(pia.includes('1.8 * dt * ghostStutter(g, dt, 0.5)'), 'return 복귀 속도 2.2→1.8');
+  check(!pia.includes('3.2)') && !pia.includes('2.4 * dt') && !pia.includes('2.2 * dt * ghostStutter(g, dt, 0.5)'), '옛 search 대기(3.2) · search(2.4) · 복귀(2.2) 잔존 없음');
+  // interaction shake-off kept
+  check(gameSrc.includes("const g = state.ghosts.pianist; if (g.mode === 'chase' || g.mode === 'search') { g.lostTimer += 2.5; }"), 'p5_piano/bell/musicbox 상호작용: 추격·수색 중이면 lostTimer += 2.5 유지');
+  // sanity: pianist chase is now slower than the player's walk speed (2.7) and librarian chase, so stopping/stepping away works
+  check(SPEEDS.walk < 2.7 + 1e-9 && SPEEDS.walk >= 2.2 && SPEEDS.sprint > 2.2, '피아니스트 추격(2.2 m/s)이 플레이어 걷기(2.7)·달리기(4.35)보다 느림 — 겉돌기 가능');
 }
 
 // ================================================================== B. collision & wall-clip fuzz
@@ -647,7 +678,7 @@ if (!DB_URL) {
     for (let i = 0; i < 40; i++) { try { const r = await jf('GET', '/api/health'); if (r.status === 200) { health = r.data; break; } } catch (_) {} await new Promise((r) => setTimeout(r, 500)); }
     check(!!health && health.ok === true && health.db.connected === true, '서버 기동 + /api/health 200 + db.connected=true', health ? JSON.stringify({ v: health.version, db: health.db, content: health.content }) : logs.slice(0, 300));
     const ct = health && health.content || {};
-    check(health && health.service === 'night-school-horror' && health.version === '2.1.1' && health.title === '없는 아이' && ct.zones === 12 && ct.chapters === 5 && ct.ghosts === 8 && ct.puzzles === 6 && ct.clues === 11 && ct.keys === 7 && ct.items === 18 && ct.doors === 9, '/api/health v2.1.1 콘텐츠 메타: 구역 12 · 챕터 5 · 귀신 8 · 퍼즐 6 · 단서 11 · 열쇠 7 · 아이템 18 · 문 9');
+    check(health && health.service === 'night-school-horror' && health.version === '2.1.2' && health.title === '없는 아이' && ct.zones === 12 && ct.chapters === 5 && ct.ghosts === 8 && ct.puzzles === 6 && ct.clues === 11 && ct.keys === 7 && ct.items === 18 && ct.doors === 9, '/api/health v2.1.2 콘텐츠 메타: 구역 12 · 챕터 5 · 귀신 8 · 퍼즐 6 · 단서 11 · 열쇠 7 · 아이템 18 · 문 9');
 
     const sess = await jf('POST', '/api/session', {});
     check(sess.status === 201 && /^[a-f0-9]{32}$/.test(sess.data.token) && /^[A-Z2-9]{8}$/.test(sess.data.code), 'POST /api/session: 새 세이브(토큰 32hex + 8자리 코드) 생성', sess.data && sess.data.code);
@@ -792,7 +823,7 @@ if (!DB_URL) {
     check(threeRes.status === 200 && (await threeRes.text()).length > 100000, 'Three.js r169 로컬 번들 서빙 (CDN 없음)');
     const rulesRes = await fetch(base + '/js/worldData.js');
     const rulesTxt = await rulesRes.text();
-    check(rulesRes.status === 200 && rulesTxt.includes('export function applyAction') && rulesTxt.includes("version: '2.1.1'"), '공유 규칙 모듈(worldData.js v2.1.1) 서빙');
+    check(rulesRes.status === 200 && rulesTxt.includes('export function applyAction') && rulesTxt.includes("version: '2.1.2'"), '공유 규칙 모듈(worldData.js v2.1.2) 서빙');
     const iconsRes = await fetch(base + '/js/icons.js');
     check(iconsRes.status === 200 && (await iconsRes.text()).includes('ICONS'), '커스텀 SVG 아이콘 모듈(icons.js) 서빙');
 

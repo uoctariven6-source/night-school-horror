@@ -1,4 +1,4 @@
-// 《없는 아이》 (THE MISSING CHILD) v2.1.1 — shared world definition & authoritative game rules.
+// 《없는 아이》 (THE MISSING CHILD) v2.1.2 — shared world definition & authoritative game rules.
 // Imported by the browser client, the Node server (validation / anti-cheat) and the test suite.
 // No DOM or three.js dependencies here on purpose.
 // 12 zones · 5 chapters · 6 puzzles · 8 ghosts · 3 floors + basement (laid out at X offsets, stairs teleport).
@@ -905,7 +905,7 @@ const MAX_SYNC_JUMP = 25; // meters between periodic syncs
 export const GAME_META = {
   title: '없는 아이',
   subtitle: 'THE MISSING CHILD',
-  version: '2.1.1',
+  version: '2.1.2',
   service: 'night-school-horror',
   endingTitle: '형, 나 여기 있어.',
   endingId: 'ending_missing_child'
