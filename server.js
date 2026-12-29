@@ -1,4 +1,4 @@
-// 《없는 아이》 (THE MISSING CHILD) v2.1.2 — Express server (static game + authoritative save/anti-cheat API + Neon persistence).
+// 《없는 아이》 (THE MISSING CHILD) v2.1.3 — Express server (static game + authoritative save/anti-cheat API + Neon persistence).
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

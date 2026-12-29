@@ -978,7 +978,7 @@ function onPickupTrigger(id) {
     audio.childGiggle(0.1);
     setTimeout(() => { if (silhouette.visible) { silhouette.visible = false; audio.whisper(1.4, 0.16); } }, 1500);
     dialogue('노란 장난감이다. 동생이 늘 쥐고 다니던… 복도 끝에 작은 그림자가 서 있다가, 눈을 깜빡이자 사라졌다.', '형', 5200);
-  } else if (id === 'signboard') dialogue('세마고등학교 안내도. 2층은 과학실·도서관, 3층은 음악실·방송실, 지하는 창고. 계단은 각각 열쇠가 있어야 열린다.', '형', 5600);
+  } else if (id === 'signboard') dialogue('피클고등학교 안내도. 2층은 과학실·도서관, 3층은 음악실·방송실, 지하는 창고. 계단은 각각 열쇠가 있어야 열린다.', '형', 5600);
   else if (id === 'student_record') dialogue('찢어진 학생 기록: “이 아이는 다른 아이들과 조금 다르게 세상을 경험한다.” 이름만 도려내져 있다.', '형', 5200);
   else if (id === 'child_drawing') {
     dialogue('침대 밑에서 나온 크레용 그림. 웃는 아이 셋. 그림 아래에 “3”이라고 눌러 쓴 자국이 있다.', '형', 5200);

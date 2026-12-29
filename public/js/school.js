@@ -1,4 +1,4 @@
-// 《없는 아이》 — 세마고등학교 12구역 (1F·2F·3F·B1) procedural environment with bespoke horror props.
+// 《없는 아이》 — 피클고등학교 12구역 (1F·2F·3F·B1) procedural environment with bespoke horror props.
 import * as THREE from '../vendor/three.module.min.js';
 import { T, makeCanvas, makeRng, makeCrayonDrawing, cloneRepeat } from './textures.js';
 import { DOORS, ITEMS, WALLS, STATIC_RECTS, STAIRS, PUZZLE_SPOTS, SPECIAL_SPOTS, HIDE_SPOTS, OBSTACLES, PUZZLE_DATA, CHAPTERS, ZONES } from './worldData.js';
@@ -506,7 +506,7 @@ export function buildSchool(scene) {
     // old school guide board (안내판) — clam-shell stand near east wall
     const board = new THREE.Group(); board.position.set(3.55, 0, 7.35); board.rotation.y = -Math.PI / 2 - 0.18; g.add(board);
     box(board, 1.25, 1.5, 0.07, M.woodDark(), 0, 1.05, 0); box(board, 1.35, 0.1, 0.5, simpleMat(0x3a3a36, 0.8), 0, 0.05, 0.08);
-    const guideTex = makePaperNote({ w: 640, h: 760, title: '세마고등학교 안내도', seed: 77, fontScale: 0.052, bg: '#cfc7ae', lines: ['1층 · 현관 / 교무실 / 보건실 / 화장실', '2층 · 과학실 / 도서관', '3층 · 음악실 / 방송실', '지하 · 창고 (출입금지)', '2·3층 계단 · 지하 창고 ─ 열쇠 필요'], stamp: '세마고' });
+    const guideTex = makePaperNote({ w: 640, h: 760, title: '피클고등학교 안내도', seed: 77, fontScale: 0.052, bg: '#cfc7ae', lines: ['1층 · 현관 / 교무실 / 보건실 / 화장실', '2층 · 과학실 / 도서관', '3층 · 음악실 / 방송실', '지하 · 창고 (출입금지)', '2·3층 계단 · 지하 창고 ─ 열쇠 필요'], stamp: '피클고' });
     plane(board, 1.1, 1.32, new THREE.MeshStandardMaterial({ map: guideTex, roughness: 0.85, emissive: 0x1a1812, emissiveIntensity: 0.7 }), 0, 1.05, 0.04);
     // clock stopped at 3:17
     const clockTex = (() => { const c = makeCanvas(256); const ctx = c.getContext('2d'); ctx.fillStyle = '#b9b4a2'; ctx.beginPath(); ctx.arc(128, 128, 120, 0, 6.28); ctx.fill(); ctx.strokeStyle = '#222'; ctx.lineWidth = 8; ctx.beginPath(); ctx.arc(128, 128, 116, 0, 6.28); ctx.stroke(); ctx.lineWidth = 6; for (let i = 0; i < 12; i++) { const a = i / 12 * 6.28; ctx.beginPath(); ctx.moveTo(128 + Math.cos(a) * 96, 128 + Math.sin(a) * 96); ctx.lineTo(128 + Math.cos(a) * 110, 128 + Math.sin(a) * 110); ctx.stroke(); } ctx.lineWidth = 8; ctx.beginPath(); ctx.moveTo(128, 128); ctx.lineTo(128 + Math.cos(-1.05) * 62, 128 + Math.sin(-1.05) * 62); ctx.stroke(); ctx.beginPath(); ctx.moveTo(128, 128); ctx.lineTo(128 + Math.cos(0.55) * 92, 128 + Math.sin(0.55) * 92); ctx.stroke(); const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t; })();
@@ -1223,7 +1223,7 @@ export function buildSchool(scene) {
   {
     const toy = makeToyCarMesh(1.1); addClueVisual('toy', toy, { x: -2.55, y: 0.04, z: 4.2 }, { spriteSize: 0.5 });
     const slipper = makeSlipperMesh(); addClueVisual('slipper', slipper, { x: -3.1, y: 0.12, z: 6.2 }, { spriteSize: 0.45 });
-    const signboard = makePaperMesh(makePaperNote({ w: 600, h: 720, title: '세마고등학교 안내도', seed: 401, fontScale: 0.05, bg: '#cfc7ae', lines: ['1층 · 현관 / 교무실 / 보건실 / 화장실', '2층 · 과학실 / 도서관', '3층 · 음악실 / 방송실', '지하 · 창고 (출입금지)', '계단은 열쇠가 있어야 열린다'], stamp: '세마고' }), 1.0, 1.25, 0, 0); addClueVisual('signboard', signboard, { x: 3.55, y: 1.05, z: 7.35 }, { spriteSize: 0.6 });
+    const signboard = makePaperMesh(makePaperNote({ w: 600, h: 720, title: '피클고등학교 안내도', seed: 401, fontScale: 0.05, bg: '#cfc7ae', lines: ['1층 · 현관 / 교무실 / 보건실 / 화장실', '2층 · 과학실 / 도서관', '3층 · 음악실 / 방송실', '지하 · 창고 (출입금지)', '계단은 열쇠가 있어야 열린다'], stamp: '피클고' }), 1.0, 1.25, 0, 0); addClueVisual('signboard', signboard, { x: 3.55, y: 1.05, z: 7.35 }, { spriteSize: 0.6 });
     addClueVisual('key_classroom', makeKeyMesh(), { x: -3.45, y: 1.12, z: 5.3 }, { spriteSize: 0.45 });
     addClueVisual('key_office', makeKeyMesh(), { x: -15.72, y: 0.72, z: -8.05 }, { spriteSize: 0.45 });
     const recTex = makePaperNote({ w: 460, h: 580, title: '학생 기록부', seed: 407, fontScale: 0.06, bg: '#d8d0b8', lines: ['이 아이는 다른 아이들과', '조금 다르게 세상을 경험한다.', '소리와 촉감으로 세상을 읽는다.', '', '이름: (도려내짐)'], stamp: '도려냄' });

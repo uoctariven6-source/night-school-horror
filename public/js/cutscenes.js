@@ -48,8 +48,8 @@ export const OPENING_SUBS = [
   { t0: 0.130, t1: 0.200, text: '장난감과 작은 신발만 남은 빈 집.' },
   { t0: 0.200, t1: 0.260, text: '나는 집 밖으로 뛰쳐나갔다.' },
   { t0: 0.260, t1: 0.340, text: '“아까 작은 아이 하나가 저쪽 학교 방향으로 가는 걸 봤는데? 혹시 네 동생 아니야?”', who: '이웃' },
-  { t0: 0.340, t1: 0.400, text: '“세마고등학교…?”' },
-  { t0: 0.400, t1: 0.500, text: '정적뿐인 세마고등학교. 그런데 어디선가 —' },
+  { t0: 0.340, t1: 0.400, text: '“피클고등학교…?”' },
+  { t0: 0.400, t1: 0.500, text: '정적뿐인 피클고등학교. 그런데 어디선가 —' },
   { t0: 0.500, t1: 0.600, text: '작은 아이 웃음소리가 들렸다.' },
   { t0: 0.600, t1: 0.740, text: '나는 건물 안으로 발을 들였다.' },
   { t0: 0.740, t1: 0.820, text: '쿵 — 등 뒤의 문이 저절로 닫혔다.' },
@@ -545,7 +545,7 @@ export function createOpeningScene() {
       const rimL = new THREE.DirectionalLight(0x8fb8f0, 0.9); rimL.position.set(5, 14, 18); g.add(rimL);
       const wash = new THREE.SpotLight(0x9fc6f0, 150, 70, 0.52, 0.6, 1.2); wash.position.set(3, 16, 21); wash.target.position.set(0, 5.5, 31); g.add(wash); g.add(wash.target);
       box(sg, 21, 10.5, 4, facMat, 0, 5.25, 0); box(sg, 6.4, 12.6, 4.4, facMat, 0, 6.3, 0.3);
-      const sgn = new THREE.Mesh(new THREE.PlaneGeometry(8.0, 1.5), new THREE.MeshBasicMaterial({ map: makeAgedSign('세마고등학교', { w: 768, h: 170, fontPx: 116, bg: '#243640', fg: '#fff8dc', seed: 77 }), toneMapped: false })); sgn.position.set(0, 10.4, 2.56); sg.add(sgn);
+      const sgn = new THREE.Mesh(new THREE.PlaneGeometry(8.0, 1.5), new THREE.MeshBasicMaterial({ map: makeAgedSign('피클고등학교', { w: 768, h: 170, fontPx: 116, bg: '#243640', fg: '#fff8dc', seed: 77 }), toneMapped: false })); sgn.position.set(0, 10.4, 2.56); sg.add(sgn);
       glowSprite(sg, 0xbfe0ff, 0, 10.4, 2.9, 7.0, 1.7, 0.35);
       for (let r = 0; r < 3; r++) for (let c = 0; c < 9; c++) {
         if (Math.abs(-8.8 + c * 2.2) < 3.4 && r < 2) continue;
@@ -583,7 +583,7 @@ export function createOpeningScene() {
     streetU.brother = brother; streetU.neighbour = neighbour; streetU.umbrella = um; streetU.kid = kid;
   }
 
-  // ============================================ SCENE 3 — SEMAGO HIGH SCHOOL GATE & ENTRANCE (night, rain, lightning, gate/door slam)
+  // ============================================ SCENE 3 — PICKLE HIGH SCHOOL GATE & ENTRANCE (night, rain, lightning, gate/door slam)
   const gate = new THREE.Group(); scene.add(gate); gate.visible = false;
   const gateU = {};
   {
@@ -626,9 +626,9 @@ export function createOpeningScene() {
       glowSprite(g, 0xffc480, sd * 3.05, 4.05, 0.1, 1.5, 1.5, 0.45);
     }
     // gate name plaque on right pillar (facing outside +Z)
-    const plaque = new THREE.Mesh(new THREE.PlaneGeometry(0.92, 0.42), new THREE.MeshBasicMaterial({ map: makeAgedSign('세마고등학교 정문', { w: 640, h: 260, fontPx: 100, bg: '#1c1610', fg: '#d8c8a0', seed: 9 }), toneMapped: false }));
+    const plaque = new THREE.Mesh(new THREE.PlaneGeometry(0.92, 0.42), new THREE.MeshBasicMaterial({ map: makeAgedSign('피클고등학교 정문', { w: 640, h: 260, fontPx: 100, bg: '#1c1610', fg: '#d8c8a0', seed: 9 }), toneMapped: false }));
     plaque.position.set(3.05, 2.55, 0.64); g.add(plaque);
-    const plaqueIn = new THREE.Mesh(new THREE.PlaneGeometry(0.92, 0.42), new THREE.MeshBasicMaterial({ map: makeAgedSign('세마고등학교 정문', { w: 640, h: 260, fontPx: 100, bg: '#161c1a', fg: '#c8c8b0', seed: 10 }), toneMapped: false }));
+    const plaqueIn = new THREE.Mesh(new THREE.PlaneGeometry(0.92, 0.42), new THREE.MeshBasicMaterial({ map: makeAgedSign('피클고등학교 정문', { w: 640, h: 260, fontPx: 100, bg: '#161c1a', fg: '#c8c8b0', seed: 10 }), toneMapped: false }));
     plaqueIn.position.set(3.05, 2.55, -0.44); plaqueIn.rotation.y = Math.PI; g.add(plaqueIn);
     // ---- iron double gate (hinged at x = ∓2.52, z=0.1); built extending +X then mirrored
     function makeGateLeaf() {
@@ -666,7 +666,7 @@ export function createOpeningScene() {
     box(g, 3.4, 2.0, 3.2, facDark, 6.5, 12.25, -19.6); box(g, 3.8, 0.24, 3.6, facDark, 6.5, 13.4, -19.6);
     for (const ax of [-2, 0, 2]) cyl(g, 0.03, 0.03, 2.6, simpleMetal(0x2a3036), 0 + ax, 14.2, -19, 5);
     // ---- big school nameplate + clock on risalit
-    const bigSignTex = makeAgedSign('세마고등학교', { w: 1024, h: 224, bg: '#0e1618', fg: '#d8d0b0', fontPx: 150, seed: 31, sub: 'SEMAGO HIGH SCHOOL' });
+    const bigSignTex = makeAgedSign('피클고등학교', { w: 1024, h: 224, bg: '#0e1618', fg: '#d8d0b0', fontPx: 150, seed: 31, sub: 'PICKLE HIGH SCHOOL' });
     box(g, 6.0, 1.34, 0.18, stdMat(0x1a2226, 0.8), 0, 7.55, -14.78);
     const bigSign = new THREE.Mesh(new THREE.PlaneGeometry(5.8, 1.22), new THREE.MeshBasicMaterial({ map: bigSignTex, toneMapped: false })); bigSign.position.set(0, 7.55, -14.67); g.add(bigSign);
     gateU.signGlow = glowSprite(g, 0x9fc8e8, 0, 7.55, -14.6, 6.4, 2.2, 0.18);
@@ -749,7 +749,7 @@ export function createOpeningScene() {
     signPlaneSmall(g, '경비실', 6.2, 2.25, -1.44, 0.8, 0.24);
     // stone sign monument (교명석) left inside gate
     box(g, 1.5, 0.5, 0.5, stdMat(0x3c444c, 0.9), -5.6, 0.25, -1.6); box(g, 1.3, 1.45, 0.32, stdMat(0x4a545c, 0.9), -5.6, 1.2, -1.6);
-    const mon = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 1.25), new THREE.MeshBasicMaterial({ map: makeAgedSign('세마고', { w: 384, h: 420, fontPx: 120, bg: '#2a3138', fg: '#c8c0a0', seed: 41 }), toneMapped: false })); mon.position.set(-5.6, 1.2, -1.42); g.add(mon);
+    const mon = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 1.25), new THREE.MeshBasicMaterial({ map: makeAgedSign('피클고', { w: 384, h: 420, fontPx: 120, bg: '#2a3138', fg: '#c8c0a0', seed: 41 }), toneMapped: false })); mon.position.set(-5.6, 1.2, -1.42); g.add(mon);
     function signPlaneSmall(parent, text, x, y, z, w, h) {
       const c = makeCanvas(256, 96); const ctx = c.getContext('2d'); ctx.fillStyle = '#141c1c'; ctx.fillRect(0, 0, 256, 96); ctx.fillStyle = '#cfc8a8'; ctx.font = `700 54px ${SERIF}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, 128, 52); const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
       const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: t })); m.position.set(x, y, z); parent.add(m); return m;

@@ -1,4 +1,4 @@
-// 《없는 아이》 v2.1.2 — test suite: world data (12 zones · 5 chapters · 6 puzzles · 8 ghosts), door clearance / open passage,
+// 《없는 아이》 v2.1.3 — test suite: world data (12 zones · 5 chapters · 6 puzzles · 8 ghosts), door clearance / open passage,
 // 3D raycast interaction keys + priority, jump-scare fairness, collision/wall-clip fuzz, zone locks & stairs, puzzle rules,
 // full playthrough, anti-cheat server validation and Neon persistence (isolated schema).
 // Run: HORROR_NEON_DATABASE_URL="postgresql://..." DB_DRIVER=neon npm test
@@ -154,7 +154,7 @@ check(WALLS.every((w) => Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]) > 0.05), '
 section('A2. v2.1.0 — 열린 문 통로·3D 직접 터치·점프스케어 규칙');
 {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  check(GAME_META.version === '2.1.2' && pkg.version === '2.1.2', '버전 2.1.2 (GAME_META · package.json)', `meta ${GAME_META.version} / pkg ${pkg.version}`);
+  check(GAME_META.version === '2.1.3' && pkg.version === '2.1.3', '버전 2.1.3 (GAME_META · package.json)', `meta ${GAME_META.version} / pkg ${pkg.version}`);
   // v2.0.0 bug: room walls were emitted without door gaps — every doorway must be wall-free at the door plane (corridor wall AND room wall).
   const eps = 0.06;
   const blockersOf = (d) => {
@@ -678,7 +678,7 @@ if (!DB_URL) {
     for (let i = 0; i < 40; i++) { try { const r = await jf('GET', '/api/health'); if (r.status === 200) { health = r.data; break; } } catch (_) {} await new Promise((r) => setTimeout(r, 500)); }
     check(!!health && health.ok === true && health.db.connected === true, '서버 기동 + /api/health 200 + db.connected=true', health ? JSON.stringify({ v: health.version, db: health.db, content: health.content }) : logs.slice(0, 300));
     const ct = health && health.content || {};
-    check(health && health.service === 'night-school-horror' && health.version === '2.1.2' && health.title === '없는 아이' && ct.zones === 12 && ct.chapters === 5 && ct.ghosts === 8 && ct.puzzles === 6 && ct.clues === 11 && ct.keys === 7 && ct.items === 18 && ct.doors === 9, '/api/health v2.1.2 콘텐츠 메타: 구역 12 · 챕터 5 · 귀신 8 · 퍼즐 6 · 단서 11 · 열쇠 7 · 아이템 18 · 문 9');
+    check(health && health.service === 'night-school-horror' && health.version === '2.1.3' && health.title === '없는 아이' && ct.zones === 12 && ct.chapters === 5 && ct.ghosts === 8 && ct.puzzles === 6 && ct.clues === 11 && ct.keys === 7 && ct.items === 18 && ct.doors === 9, '/api/health v2.1.3 콘텐츠 메타: 구역 12 · 챕터 5 · 귀신 8 · 퍼즐 6 · 단서 11 · 열쇠 7 · 아이템 18 · 문 9');
 
     const sess = await jf('POST', '/api/session', {});
     check(sess.status === 201 && /^[a-f0-9]{32}$/.test(sess.data.token) && /^[A-Z2-9]{8}$/.test(sess.data.code), 'POST /api/session: 새 세이브(토큰 32hex + 8자리 코드) 생성', sess.data && sess.data.code);
@@ -823,7 +823,7 @@ if (!DB_URL) {
     check(threeRes.status === 200 && (await threeRes.text()).length > 100000, 'Three.js r169 로컬 번들 서빙 (CDN 없음)');
     const rulesRes = await fetch(base + '/js/worldData.js');
     const rulesTxt = await rulesRes.text();
-    check(rulesRes.status === 200 && rulesTxt.includes('export function applyAction') && rulesTxt.includes("version: '2.1.2'"), '공유 규칙 모듈(worldData.js v2.1.2) 서빙');
+    check(rulesRes.status === 200 && rulesTxt.includes('export function applyAction') && rulesTxt.includes("version: '2.1.3'"), '공유 규칙 모듈(worldData.js v2.1.3) 서빙');
     const iconsRes = await fetch(base + '/js/icons.js');
     check(iconsRes.status === 200 && (await iconsRes.text()).includes('ICONS'), '커스텀 SVG 아이콘 모듈(icons.js) 서빙');
 

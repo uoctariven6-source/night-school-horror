@@ -1,4 +1,4 @@
-// 《없는 아이》 (THE MISSING CHILD) v2.1.2 — shared world definition & authoritative game rules.
+// 《없는 아이》 (THE MISSING CHILD) v2.1.3 — shared world definition & authoritative game rules.
 // Imported by the browser client, the Node server (validation / anti-cheat) and the test suite.
 // No DOM or three.js dependencies here on purpose.
 // 12 zones · 5 chapters · 6 puzzles · 8 ghosts · 3 floors + basement (laid out at X offsets, stairs teleport).
@@ -146,7 +146,7 @@ export const ITEMS = [
   { id: 'slipper', kind: 'clue', zone: 'lobby', name: '작은 실내화', short: '실내화', pos: [-3.1, 6.2], reqClues: [], reqPuzzles: [],
     desc: '신발장 구석에 놓인 작은 노란 실내화 한 짝. 다른 한 짝은 없다. 동생은 맨발로 어딘가로 뛰어갔을까?' },
   { id: 'signboard', kind: 'clue', zone: 'lobby', name: '오래된 학교 안내판', short: '학교 안내판', pos: [3.3, 7.1], reqClues: [], reqPuzzles: [],
-    desc: '「세마고등학교 안내도」 — 1층: 현관· 교무실·보건실·화장실 / 2층: 과학실·도서관 / 3층: 음악실·방송실 / 지하: 창고. 2층·3층·지하로 가는 계단은 각각 열쇠가 필요하다.' },
+    desc: '「피클고등학교 안내도」 — 1층: 현관· 교무실·보건실·화장실 / 2층: 과학실·도서관 / 3층: 음악실·방송실 / 지하: 창고. 2층·3층·지하로 가는 계단은 각각 열쇠가 필요하다.' },
   { id: 'key_classroom', kind: 'key', zone: 'lobby', name: '1학년 교실 열쇠', short: '교실 열쇠', pos: [-3.55, 5.3], reqClues: ['slipper'], reqPuzzles: [],
     desc: '실내화가 들어 있던 신발장 칸 깊은 곳에서 나온 녹슨 열쇠. 「1-1」이라고 적혀 있다. 복도 북쪽 1학년 교실 문을 열 수 있다.' },
   { id: 'key_office', kind: 'key', zone: 'classroom', name: '교무실 열쇠', short: '교무실 열쇠', pos: [-16.0, -8.5], reqClues: ['toy'], reqPuzzles: ['p1'],
@@ -905,7 +905,7 @@ const MAX_SYNC_JUMP = 25; // meters between periodic syncs
 export const GAME_META = {
   title: '없는 아이',
   subtitle: 'THE MISSING CHILD',
-  version: '2.1.2',
+  version: '2.1.3',
   service: 'night-school-horror',
   endingTitle: '형, 나 여기 있어.',
   endingId: 'ending_missing_child'
